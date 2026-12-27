@@ -51,6 +51,8 @@ struct Sway {
 // .obj-Autos aus assets/cars (Wavefront OBJ + MTL + Farbtextur, Raeder als eigene Gruppen "wheel-front-left" ...)
 int carModelCount();
 const std::string& carModelName(int i);
+struct EngineSound;
+EngineSound carSoundProfile(int kind);   // Motorklang des Spielerfahrzeugs: 0 Auto (gewaehltes Modell), 1 Moped, 2 Motorrad
 extern int carModelSel;           // gewaehltes Auto des Spielers (-1 = Eigenbau)
 void carModelCycle();
 int carModelFind(const std::string& name);   // Index oder -1
@@ -89,6 +91,7 @@ struct Ui {
     void flush(const Mat4& mvp);
 };
 extern Ui ui;
+void loadScreenBackground(const Mat4& mvp, float W, float H);   // roter Carbon-Hintergrund (vor ui.flush zeichnen)
 namespace col {
 const Color white{238, 240, 244, 255}, gray{150, 156, 166, 255}, accent{255, 184, 48, 255}, red{238, 70, 60, 255}, green{80, 225, 120, 255},
     blue{110, 180, 255, 255}, dark{16, 18, 24, 215}, btn{38, 42, 52, 235}, btnHot{58, 66, 84, 245};

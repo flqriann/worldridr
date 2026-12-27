@@ -54,6 +54,7 @@ typedef ptrdiff_t GLsizeiptr;
     X(GLint, GetUniformLocation, (GLuint, const GLchar*)) \
     X(void, Uniform1i, (GLint, GLint)) \
     X(void, Uniform1f, (GLint, GLfloat)) \
+    X(void, Uniform2f, (GLint, GLfloat, GLfloat)) \
     X(void, Uniform3f, (GLint, GLfloat, GLfloat, GLfloat)) \
     X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat)) \
     X(void, Uniform4fv, (GLint, GLsizei, const GLfloat*)) \
@@ -79,6 +80,7 @@ typedef ptrdiff_t GLsizeiptr;
     X(void, GenRenderbuffers, (GLsizei, GLuint*)) \
     X(void, BindRenderbuffer, (GLenum, GLuint)) \
     X(void, RenderbufferStorage, (GLenum, GLenum, GLsizei, GLsizei)) \
+    X(void, RenderbufferStorageMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei)) \
     X(void, FramebufferRenderbuffer, (GLenum, GLenum, GLenum, GLuint)) \
     X(GLenum, CheckFramebufferStatus, (GLenum)) \
     X(void, DeleteFramebuffers, (GLsizei, const GLuint*)) \
@@ -127,17 +129,19 @@ struct Font {
     void draw(Batch& b, float x, float y, float px, Color c, const std::string& s) const;
 };
 
-struct Target { // Render-Ziel fuer Spiegel
-    GLuint fbo = 0, tex = 0, depth = 0;
-    int w = 0, h = 0;
-    void create(int w, int h);
+struct Target { // Render-Ziel fuer Spiegel und Szene; samples > 0: Mehrfachabtastung (MSAA, ohne Textur, wird per Blit aufgeloest)
+    GLuint fbo = 0, tex = 0, depth = 0, color = 0;
+    int w = 0, h = 0, samples = 0;
+    void create(int w, int h, int samples = 0);
     void destroy();
 };
 
 // Modi: 0 Farbe, 1 Gelaende (Satellitenbild), 2 Strasse, 3 Gebaeude, 4 Textur, 5 Text, 6 Himmel
 // 7 = Editor-Objekt (Textur in Weltkoordinaten, Farbe ueber gfxTint)
-enum { FLAG_LIT = 1, FLAG_FOG = 2, FLAG_GLOSS = 4 };
+enum { FLAG_LIT = 1, FLAG_FOG = 2, FLAG_GLOSS = 4, FLAG_TEX = 8, FLAG_ATEST = 16, FLAG_PBR = 32 };   // TEX: Farbe * Textur (uTex), ATEST: Alpha-Test, PBR: Fahrzeugmaterial (gfxMaterial)
+void gfxMaterial(float metal, float rough, float coat, float ao = 1.0f);   // fuer FLAG_PBR: Metallanteil, Rauheit, Klarlack, Verschattung der Unterseiten
 bool gfxInit();
+void gfxFxaa(GLuint tex, int srcW, int srcH);   // Kantenglaettung (FXAA): Textur bildfuellend in den aktuellen Viewport zeichnen (skaliert mit)
 void gfxModel(const Mat4& m);
 void gfxTile(float metres);
 GLuint gfxTextureFile(const std::string& path);

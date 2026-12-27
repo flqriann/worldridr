@@ -55,6 +55,7 @@ in vec3 vW; in vec3 vN; in vec2 vUV; in vec4 vC;
 uniform int uQ; uniform int uMode; uniform int uFlags; uniform sampler2D uTex; uniform vec3 uCam; uniform vec3 uSun; uniform mat4 uInvVP; uniform vec3 uTint; uniform float uTile;
 uniform vec4 uEnv; uniform float uSnow; uniform vec3 uHP; uniform vec3 uHD; uniform float uHOn;
 uniform vec4 uL[24]; uniform int uNL;
+uniform vec4 uMat;   // Fahrzeugmaterial (FLAG_PBR): Metall, Rauheit, Klarlack, Verschattung
 out vec4 o;
 float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
 float vnoise(vec2 p){
@@ -190,9 +191,13 @@ void main(){
       // Markierungen (weich, abgenutzt)
       float line=0.0;
       if((fl&1)!=0 && lanesF>=1.5){
+        // Spurlinien von der festen Seite aus zaehlen: links der Einfuegestelle (vN.z, Spuren von links) vom linken Rand, rechts davon vom
+        // rechten Rand. So entsteht eine einlaufende Abbiegespur auf ihrer Seite, die durchgehenden Spuren bleiben liegen.
         float lw=lw0; float x=(lat+hw)/lw; float k=floor(x+0.5);
         float d=abs(x-k)*lw;
-        if(k>=1.0 && k<=lanesF-0.5){
+        float gp=vN.z; bool okL=k>=1.0 && k<=lanesF-0.5;
+        if(gp>-0.5 && x>gp+0.25){ float xr=(hw-lat)/lw; float kr=floor(xr+0.5); d=abs(xr-kr)*lw; k=lanesF-kr; okL=kr>=1.0 && kr<=lanesF-0.15; }
+        if(okL){
           int cb=(fl>>5)&7;                                  // Spuren der Gegenrichtung (links), 0 = Mitte
           float cpos=cb>0 ? float(cb) : lanesF*0.5;
           bool center=((fl&4)==0) && (abs(k-cpos)<0.1);
@@ -227,7 +232,56 @@ void main(){
     }
     o=vec4(fog(c*l+c*LL+em),1.0); return;
   }
-  vec3 c=vC.rgb*uTint;
+  vec4 tx=(uFlags&8)!=0 ? texture(uTex,vUV) : vec4(1.0);   // Fahrzeugmodelle (glTF): Basisfarbtextur
+  if((uFlags&16)!=0 && tx.a<0.5) discard;                    // Alpha-Test (Gitter, Kennzeichen-Ausschnitte)
+  if((uFlags&32)!=0){ // ---- Fahrzeuge: physikalisch basiert (GGX, Fresnel, Klarlack, Umgebungsspiegelung) ----
+    vec3 alb=vC.rgb*uTint*tx.rgb;
+    float met=clamp(uMat.x,0.0,1.0), rough=clamp(uMat.y,0.035,1.0), coat=clamp(uMat.z,0.0,1.0);
+    vec3 V=normalize(uCam-vW); vec3 N=nn; if(dot(N,V)<0.0) N=-N;   // Rueckseiten (Innenraum durchs Glas) wie Vorderseiten schattieren
+    float NdV=max(dot(N,V),1e-3), day=uEnv.x;
+    // Sonne: Farbe nach Sonnenstand, Bewoelkung daempft
+    float sunUp=smoothstep(-0.06,0.12,uSun.y)*(1.0-0.8*uEnv.y);
+    vec3 sunC=mix(vec3(1.0,0.52,0.26),vec3(1.0,0.96,0.90),smoothstep(0.02,0.40,uSun.y))*sunUp;
+    vec3 L=uSun; float NdL=max(dot(N,L),0.0);
+    vec3 H=normalize(L+V); float NdH=max(dot(N,H),0.0), VdH=max(dot(V,H),0.0);
+    vec3 F0=mix(vec3(0.04),alb,met);
+    float a=rough*rough, a2=a*a, dd=NdH*NdH*(a2-1.0)+1.0, D=a2/(3.14159*dd*dd);
+    float k=(rough+1.0)*(rough+1.0)/8.0, G=NdV/(NdV*(1.0-k)+k)*NdL/(NdL*(1.0-k)+k);
+    vec3 Fs=F0+(1.0-F0)*pow(1.0-VdH,5.0);
+    vec3 spec=min(D*G/max(4.0*NdV*NdL,1e-3),60.0)*Fs*NdL*sunC;
+    // Umgebung: Himmel oben, Horizont mit Silhouetten (Haeuser/Baeume), Strasse/Gras unten; rauere Flaechen sehen sie verwaschen
+    vec3 R=reflect(-V,N);
+    float az=atan(R.z,R.x);
+    float sil=0.04+0.16*(vnoise(vec2(az*5.0,0.3))*0.65+vnoise(vec2(az*21.0,1.7))*0.35);
+    float bl=0.02+rough*0.35;
+    vec3 skyR=sky(normalize(vec3(R.x,max(R.y,0.03),R.z)));
+    vec3 skyAvg=mix(vec3(0.012,0.016,0.03),vec3(0.50,0.60,0.74),day)*(1.0-0.3*uEnv.y);
+    vec3 env=mix(skyR,skyAvg,clamp(rough*1.3,0.0,1.0));
+    vec3 city=mix(vec3(0.006,0.007,0.010),vec3(0.26,0.27,0.27),day)*(0.55+0.45*vnoise(vec2(az*38.0,R.y*24.0)));
+    env=mix(env,city,smoothstep(sil+bl,sil-bl,R.y)*(1.0-0.4*rough));
+    vec3 gnd=mix(vec3(0.004,0.005,0.006),vec3(0.13,0.13,0.12),day);
+    env=mix(env,gnd,smoothstep(0.015+bl,-0.02-bl,R.y));
+    // Umgebungslicht von Himmel und Boden, Unterseiten verschattet
+    float ao=mix(1.0,0.38+0.62*clamp(N.y*0.55+0.6,0.0,1.0),uMat.w);
+    vec3 amb=mix(mix(vec3(0.010),vec3(0.17,0.16,0.14),day),mix(vec3(0.016,0.022,0.04),vec3(0.40,0.47,0.58),day)*(1.0-0.2*uEnv.y),N.y*0.5+0.5)*ao;
+    vec3 Fe=F0+(max(vec3(1.0-rough),F0)-F0)*pow(1.0-NdV,5.0);
+    vec3 kd=(1.0-Fs)*(1.0-met);
+    vec3 col=alb*kd*(amb+sunC*NdL*0.62)+spec+env*Fe*ao*(0.35+0.65*day+0.25)+alb*(hl*0.9+LL)*(1.0-met*0.6);
+    // Klarlack: zweite, glatte Schicht mit eigener Spiegelung und scharfem Glanzpunkt
+    if(coat>0.0){
+      float Fc=0.04+0.96*pow(1.0-NdV,5.0);
+      float ca=0.05*0.05, cd=NdH*NdH*(ca*ca-1.0)+1.0, Dc=ca*ca/(3.14159*cd*cd);
+      vec3 cenv=mix(sky(normalize(vec3(R.x,max(R.y,0.03),R.z))),city,smoothstep(sil+0.02,sil-0.02,R.y));
+      cenv=mix(cenv,gnd,smoothstep(0.015,-0.02,R.y));
+      col=col*(1.0-coat*Fc)+coat*(Fc*cenv*ao+min(Dc*0.25,80.0)*Fc*NdL*sunC);
+    }
+    // weicher Uebergang statt ausgebrannter Glanzlichter
+    col=col/(1.0+max(col-vec3(0.82),vec3(0.0))*0.9);
+    float al=vC.a*((uFlags&16)==0 ? tx.a : 1.0);
+    if(al<0.99) al=clamp(al+dot(Fe,vec3(0.333))*0.9+coat*0.04,0.0,1.0);   // Glas: Spiegelung macht es zum Rand hin deckender
+    o=vec4((uFlags&2)!=0 ? fog(col) : col, al); return;
+  }
+  vec3 c=vC.rgb*uTint*tx.rgb;
   if((uFlags&1)!=0) c=c*l+c*LL;
   if((uFlags&4)!=0 && dot(nn,normalize(vW-uCam))>0.28){ c=vec3(0.13,0.13,0.14)*(vC.a<0.99?0.0:1.0); if(vC.a<0.99){ o=vec4(0.0); return; } }
   else if((uFlags&4)!=0){ // Lack/Glas: Himmelsspiegelung + Glanzlicht
@@ -236,13 +290,13 @@ void main(){
     c+=sky(normalize(vec3(r.x,abs(r.y)+0.02,r.z)))*fr*0.55+vec3(1.0,0.95,0.85)*pow(max(dot(r,uSun),0.0),70.0)*0.7;
   }
   if((uFlags&2)!=0) c=fog(c);
-  o=vec4(c,vC.a);
+  o=vec4(c,vC.a*((uFlags&8)!=0 && (uFlags&16)==0 ? tx.a : 1.0));
 }
 )";
 
 static struct {
     GLuint prog = 0, dynVao = 0, dynVbo = 0;
-    GLint uMVP, uMode, uFlags, uTex, uCam, uSun, uInvVP, uBias, uTint, uModel, uTile, uQ, uInst, uEnv, uSnow, uHP, uHD, uHOn, uSink, uL, uNL;
+    GLint uMVP, uMode, uFlags, uTex, uCam, uSun, uInvVP, uBias, uTint, uModel, uTile, uQ, uInst, uEnv, uSnow, uHP, uHD, uHOn, uSink, uL, uNL, uMat;
     float maxAniso = 1;
 } G;
 
@@ -282,6 +336,7 @@ bool gfxInit() {
     G.uCam = glGetUniformLocation(G.prog, "uCam"); G.uSun = glGetUniformLocation(G.prog, "uSun");
     G.uInvVP = glGetUniformLocation(G.prog, "uInvVP"); G.uBias = glGetUniformLocation(G.prog, "uBias");
     G.uTint = glGetUniformLocation(G.prog, "uTint"); G.uQ = glGetUniformLocation(G.prog, "uQ");
+    G.uMat = glGetUniformLocation(G.prog, "uMat");
     G.uL = glGetUniformLocation(G.prog, "uL"); G.uNL = glGetUniformLocation(G.prog, "uNL");
     G.uEnv = glGetUniformLocation(G.prog, "uEnv"); G.uSnow = glGetUniformLocation(G.prog, "uSnow");
     G.uSink = glGetUniformLocation(G.prog, "uSink"); glUniform4f(G.uSink, 0, 0, 0, 0);
@@ -307,6 +362,7 @@ bool gfxInit() {
 }
 
 void gfxMode(int mode, int flags) { glUniform1i(G.uMode, mode); glUniform1i(G.uFlags, flags); glUniform3f(G.uTint, 1, 1, 1); }
+void gfxMaterial(float metal, float rough, float coat, float ao) { glUniform4f(G.uMat, metal, rough, coat, ao); }
 void gfxModel(const Mat4& m) { glUniformMatrix4fv(G.uModel, 1, GL_FALSE, m.m); }
 void gfxTile(float metres) { glUniform1f(G.uTile, metres); }
 void gfxInstanced(bool on) { glUniform1i(G.uInst, on ? 1 : 0); }
@@ -515,14 +571,28 @@ void Font::draw(Batch& b, float x, float y, float px, Color c, const std::string
 void Target::destroy() {
     if (fbo) glDeleteFramebuffers(1, &fbo);
     if (depth) glDeleteRenderbuffers(1, &depth);
+    if (color) glDeleteRenderbuffers(1, &color);
     if (tex) glDeleteTextures(1, &tex);
-    fbo = depth = tex = 0; w = h = 0;
+    fbo = depth = tex = color = 0; w = h = samples = 0;
 }
-void Target::create(int w_, int h_) {
+void Target::create(int w_, int h_, int samples_) {
     destroy();
-    w = w_; h = h_;
+    w = w_; h = h_; samples = samples_;
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    if (samples > 0) {
+        glGenRenderbuffers(1, &color);
+        glBindRenderbuffer(GL_RENDERBUFFER, color);
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_RGBA8, w, h);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
+        glGenRenderbuffers(1, &depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, depth);
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH_COMPONENT24, w, h);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { logMsg("MSAA-Puffer nicht verfuegbar"); glBindFramebuffer(GL_FRAMEBUFFER, 0); destroy(); }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return;
+    }
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -536,6 +606,54 @@ void Target::create(int w_, int h_) {
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+// ---------- Kantenglaettung (FXAA, nach T. Lottes, vereinfachte Fassung) ----------
+static const char* FXAA_VS = R"(#version 330 core
+out vec2 vUV;
+void main(){ vec2 p=vec2((gl_VertexID<<1)&2, gl_VertexID&2); vUV=p; gl_Position=vec4(p*2.0-1.0,0.0,1.0); }
+)";
+static const char* FXAA_FS = R"(#version 330 core
+uniform sampler2D uT; uniform vec2 uInv; in vec2 vUV; out vec4 o;
+float L(vec3 c){ return dot(c,vec3(0.299,0.587,0.114)); }
+void main(){
+  vec3 nw=texture(uT,vUV+vec2(-1.0,-1.0)*uInv).rgb, ne=texture(uT,vUV+vec2(1.0,-1.0)*uInv).rgb;
+  vec3 sw=texture(uT,vUV+vec2(-1.0,1.0)*uInv).rgb, se=texture(uT,vUV+vec2(1.0,1.0)*uInv).rgb, m=texture(uT,vUV).rgb;
+  float lNW=L(nw), lNE=L(ne), lSW=L(sw), lSE=L(se), lM=L(m);
+  float lMin=min(lM,min(min(lNW,lNE),min(lSW,lSE))), lMax=max(lM,max(max(lNW,lNE),max(lSW,lSE)));
+  if(lMax-lMin<max(0.0312,lMax*0.125)){ o=vec4(m,1.0); return; }   // keine Kante
+  vec2 dir=vec2(-((lNW+lNE)-(lSW+lSE)), (lNW+lSW)-(lNE+lSE));
+  float red=max((lNW+lNE+lSW+lSE)*0.03125, 1.0/128.0);
+  dir=clamp(dir/(min(abs(dir.x),abs(dir.y))+red), vec2(-8.0), vec2(8.0))*uInv;
+  vec3 a=0.5*(texture(uT,vUV+dir*(1.0/3.0-0.5)).rgb+texture(uT,vUV+dir*(2.0/3.0-0.5)).rgb);
+  vec3 b=a*0.5+0.25*(texture(uT,vUV-dir*0.5).rgb+texture(uT,vUV+dir*0.5).rgb);
+  float lB=L(b);
+  o=vec4((lB<lMin||lB>lMax)?a:b,1.0);
+}
+)";
+void gfxFxaa(GLuint tex, int srcW, int srcH) {
+    static GLuint prog = 0, vao = 0;
+    static GLint uInv = -1, uT = -1;
+    if (!prog) {
+        prog = glCreateProgram();
+        glAttachShader(prog, compile(GL_VERTEX_SHADER, FXAA_VS));
+        glAttachShader(prog, compile(GL_FRAGMENT_SHADER, FXAA_FS));
+        glLinkProgram(prog);
+        uInv = glGetUniformLocation(prog, "uInv"); uT = glGetUniformLocation(prog, "uT");
+        glGenVertexArrays(1, &vao);
+    }
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glUseProgram(prog);
+    glUniform1i(uT, 0);
+    glUniform2f(uInv, 1.0f / std::max(1, srcW), 1.0f / std::max(1, srcH));
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+    glUseProgram(G.prog);
+    glEnable(GL_DEPTH_TEST);
 }
 
 void gfxLamps(const float* xyzw, int n) {

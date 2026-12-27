@@ -260,14 +260,14 @@ bool terrainAt(const TerrainOv& t, long ix, long iy, float& out) {
 }
 } // namespace
 
-void applyTerrain(int tx, int ty, float* heights) {
+void applyTerrain(int z, int tx, int ty, float* heights) {
     const TerrainOv& t = terrainOv();
     if (!t.ok) return;
     const double PI_ = 3.14159265358979323846;
-    double s12 = 4096.0 * 256.0, sz = std::ldexp(256.0, t.zoom);
+    double s12 = std::ldexp(256.0, z), sz = std::ldexp(256.0, t.zoom);   // s12: Pixel der Welt in Zoom z (12 oder 14)
     for (int iy = 0; iy < 256; iy++) {
         for (int ix = 0; ix < 256; ix++) {
-            // Mitte des Zoom-12-Pixels -> Geokoordinate -> Pixel des Hoehenmodells
+            // Mitte des Pixels (Zoom z) -> Geokoordinate -> Pixel des Hoehenmodells
             double gx12 = (double)tx * 256 + ix + 0.5, gy12 = (double)ty * 256 + iy + 0.5;
             double lon = gx12 / s12 * 360.0 - 180.0;
             double lat = std::atan(std::sinh(PI_ * (1.0 - 2.0 * gy12 / s12))) * 180.0 / PI_;

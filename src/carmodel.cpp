@@ -1,8 +1,12 @@
 // Automodell: geloftete Karosserie, Raeder mit Felgen, Innenraum und analoges 3D-Armaturenbrett
 #include "game.h"
+#include "audio.h"
+#include "glbmodel.h"
 #include "stb_image.h"
+#include <nlohmann/json.hpp>
 #include <cstring>
 #include <filesystem>
+#include <unordered_map>
 
 Vec3 EYE{-0.36f, 0.60f, 0.22f};
 const Vec3 MIRROR_POS[3] = {{-1.0f, 0.36f, -0.78f}, {0.0f, 0.745f, -0.20f}, {1.0f, 0.36f, -0.78f}};
@@ -10,6 +14,28 @@ const float MIRROR_HW[3] = {0.105f, 0.12f, 0.105f}, MIRROR_HH[3] = {0.065f, 0.03
 
 static Mesh mBody, mTrim, mGlass, mInterior, mWheel, mSteer, mDashGeo, mDashText;
 static Batch dynGeo, dynText, dynLit, dynGlow, shadow;
+// Weicher Bodenschatten: abgerundetes Rechteck, innen am dunkelsten, zum Rand hin auslaufend
+// (frueher ein gleichmaessig halbtransparentes schwarzes Viereck mit harter Kante).
+static void softShadow(Batch& b, float x0, float x1, float z0, float z1, float y, int alpha) {
+    const int N = 28;
+    float cx = (x0 + x1) * 0.5f, cz = (z0 + z1) * 0.5f, hx = (x1 - x0) * 0.5f, hz = (z1 - z0) * 0.5f;
+    static const float rr[4] = {0.0f, 0.62f, 0.95f, 1.22f};       // Ringe relativ zur halben Ausdehnung
+    const float aa[4] = {1.0f, 0.9f, 0.45f, 0.0f};                 // Deckkraft je Ring
+    auto P = [&](int ring, int k) {
+        float a = 6.2831853f * k / N, c = std::cos(a), sn = std::sin(a);
+        float ex = std::copysign(std::pow(std::fabs(c), 0.5f), c), ez = std::copysign(std::pow(std::fabs(sn), 0.5f), sn);   // Superellipse (Rechteck mit runden Ecken)
+        float ox = ring == 3 ? 0.35f : 0.0f;                         // Aussenrand: fester Saum statt nur Skalierung
+        return Vec3{cx + ex * (hx * rr[ring] + ox * (ring == 3)), y, cz + ez * (hz * rr[ring] + ox * (ring == 3))};
+    };
+    auto C = [&](int ring) { return Color{0, 0, 0, (uint8_t)std::lround(alpha * aa[ring])}; };
+    for (int ring = 0; ring < 3; ring++)
+        for (int k = 0; k < N; k++) {
+            Vec3 a0 = P(ring, k), a1 = P(ring, k + 1), b0 = P(ring + 1, k), b1 = P(ring + 1, k + 1);
+            if (ring == 0) { b.vert(a0, {0, 1, 0}, 0, 0, C(0)); b.vert(b1, {0, 1, 0}, 0, 0, C(1)); b.vert(b0, {0, 1, 0}, 0, 0, C(1)); continue; }
+            b.vert(a0, {0, 1, 0}, 0, 0, C(ring)); b.vert(a1, {0, 1, 0}, 0, 0, C(ring)); b.vert(b1, {0, 1, 0}, 0, 0, C(ring + 1));
+            b.vert(a0, {0, 1, 0}, 0, 0, C(ring)); b.vert(b1, {0, 1, 0}, 0, 0, C(ring + 1)); b.vert(b0, {0, 1, 0}, 0, 0, C(ring + 1));
+        }
+}
 static Mat4 gaugeM, screenM;
 static const Mat4 I4 = identity();
 
@@ -210,6 +236,33 @@ static void buildInterior() {
 // ---------- .obj-Autos (assets/cars) ----------
 namespace {
 struct LampTri { Vec3 p[3]; Vec3 n; int kind; float x, z; };
+// Leuchtpunkt fuer den Lichtschein: zusammengefasste Leuchtflaechen gleicher Art und Seite (kind wie LampTri: 1 Brems/Rueck, 2 Blinker, 3 weiss, 4 Scheinwerfer)
+struct LampSpot { Vec3 c, n; float size; int kind; bool rear; float x; };
+std::vector<LampSpot> spotsOf(const std::vector<LampTri>& tris, float zmid) {
+    struct Acc { Vec3 c{}, n{}; float area = 0; int kind; bool rear; bool left; };
+    std::vector<Acc> acc;
+    for (const LampTri& t : tris) {
+        Vec3 cr = cross(t.p[1] - t.p[0], t.p[2] - t.p[0]);
+        float a = length(cr) * 0.5f + 1e-7f;
+        Vec3 c = (t.p[0] + t.p[1] + t.p[2]) * (1.0f / 3);
+        bool rear = c.z > zmid, left = c.x < 0;
+        size_t i = 0;
+        while (i < acc.size() && !(acc[i].kind == t.kind && acc[i].rear == rear && acc[i].left == left)) i++;
+        if (i == acc.size()) { Acc n; n.kind = t.kind; n.rear = rear; n.left = left; acc.push_back(n); }
+        acc[i].c += c * a; acc[i].n += t.n * a; acc[i].area += a;
+    }
+    std::vector<LampSpot> out;
+    for (const Acc& a : acc) {
+        LampSpot s;
+        s.c = a.c * (1.0f / a.area);
+        s.n = length(a.n) > 1e-6f ? normalize(a.n) : Vec3{0, 0, a.rear ? 1.0f : -1.0f};
+        if (std::fabs(s.n.z) < 0.25f) s.n = normalize(Vec3{s.n.x, s.n.y, a.rear ? 0.6f : -0.6f});   // seitlich zeigende Flaechen: Schein trotzdem nach vorn/hinten
+        s.size = std::sqrt(a.area);
+        s.kind = a.kind; s.rear = a.rear; s.x = s.c.x;
+        out.push_back(s);
+    }
+    return out;
+}
 struct ObjCar {
     std::string name;
     bool tried = false, ok = false, hasWheels = false, hasPaint = false, hasLamps = false;
@@ -222,6 +275,13 @@ struct ObjCar {
     Vec3 wc[4];                   // Radmittelpunkte
     Vec3 lo, hi;                  // Abmessungen im Autokoordinatensystem (Vorwaerts = -z, Boden = -0.525)
     Color ref{176, 28, 34, 255};  // Originalfarbe des Lacks
+    // glTF-Modelle (.glb/.gltf): Teile mit eigener Textur statt paint/body/glass/wheel
+    struct TexPart { Mesh mesh, lod[2]; GLuint tex = 0; int cls = 0; int wheel = -1; bool atest = false; float mat[3] = {0, 0.5f, 0}; };   // cls: 0 Karosserie, 1 Lack, 2 Glas; lod: vereinfacht fuer 30 m / 80 m
+    std::vector<TexPart> parts;
+    std::string file;             // Pfad der Modelldatei
+    std::vector<LampSpot> spots;  // Lichtschein (aus lamps oder pads)
+    bool spotsInit = false;
+    float occBase = -0.09f, occScale = 1.0f;   // Insassen senkrecht stauchen, damit der Kopf unter dem Dach bleibt
 };
 std::vector<ObjCar> objCars;
 
@@ -296,7 +356,7 @@ int wheelCorner(const std::string& nameIn) {
     if (has(n, "back") || has(n, "rear")) bk = true;
     if (has(n, "left")) lf = true;
     if (has(n, "right")) rt = true;
-    size_t us = n.find_last_of("_-");
+    size_t us = n.find_last_of("_-. ");
     std::string suf = us == std::string::npos ? "" : n.substr(us + 1);
     if (suf.size() == 2 && (suf[0] == 'f' || suf[0] == 'r' || suf[0] == 'b') && (suf[1] == 'l' || suf[1] == 'r')) {
         fr = suf[0] == 'f'; bk = !fr; lf = suf[1] == 'l'; rt = !lf;
@@ -589,29 +649,649 @@ bool loadObjCar(ObjCar& m) {
     return true;
 }
 
+// ---------- glTF-Fahrzeuge (assets/cars/*.glb|.gltf, assets/bikes/*.glb|.gltf) ----------
+// Teile werden ueber Knoten-, Mesh- und Materialnamen erkannt (Rad vorn links, Lack, Glas, Leuchten); wo Namen fehlen, ueber die Lage.
+// Optionale Begleitdatei <name>.json neben dem Modell:
+//   {"length": 4.6, "forward": "+z", "paint": "Materialname", "kind": 1, "rider": true, "credit": "Autor, Lizenz, Quelle"}
+nlohmann::json sidecarOf(const std::string& modelPath) {
+    std::string p = modelPath.substr(0, modelPath.find_last_of('.')) + ".json";
+    FILE* f = fopen(p.c_str(), "rb");
+    if (!f) return nlohmann::json::object();
+    std::string s;
+    char b[4096];
+    size_t n;
+    while ((n = fread(b, 1, sizeof b, f)) > 0) s.append(b, n);
+    fclose(f);
+    nlohmann::json j = nlohmann::json::parse(s, nullptr, false);
+    return j.is_object() ? j : nlohmann::json::object();
+}
+std::vector<std::string> splitWords(const std::string& s) {
+    // trennt an Sonderzeichen und an CamelCase-Grenzen: "WheelFrontL" -> wheel front l, "LBrakePad" -> l brake pad
+    std::vector<std::string> out;
+    std::string cur;
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (!isalnum(ch)) { if (!cur.empty()) { out.push_back(cur); cur.clear(); } continue; }
+        if (!cur.empty() && isupper(ch)) {
+            unsigned char pv = (unsigned char)s[i - 1], nx = i + 1 < s.size() ? (unsigned char)s[i + 1] : 0;
+            if (islower(pv) || isdigit(pv) || (isupper(pv) && islower(nx))) { out.push_back(cur); cur.clear(); }
+        }
+        cur += (char)tolower(ch);
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+bool hasWord(const std::vector<std::string>& w, std::initializer_list<const char*> l) {
+    for (const auto& x : w) for (const char* y : l) if (x == y) return true;
+    return false;
+}
+bool hasSub(const std::string& s, std::initializer_list<const char*> l) {
+    for (const char* y : l) if (s.find(y) != std::string::npos) return true;
+    return false;
+}
+// Radecke aus Woertern: fl/fr/rl/rr, front/rear/left/right (auch deutsch). -1 = unbekannt
+int cornerOfWords(const std::vector<std::string>& w) {
+    for (const auto& x : w) {
+        if (x == "fl" || x == "lf") return 0;
+        if (x == "fr" || x == "rf") return 1;
+        if (x == "rl" || x == "lr" || x == "bl" || x == "lb") return 2;
+        if (x == "rr" || x == "br" || x == "rb") return 3;
+    }
+    bool fr = hasWord(w, {"front", "vorne", "vorn", "vl", "vr"}), bk = hasWord(w, {"rear", "back", "hinten", "hl", "hr"});
+    bool lf = hasWord(w, {"left", "links", "l", "vl", "hl"}), rt = hasWord(w, {"right", "rechts", "r", "vr", "hr"});
+    if (fr == bk || lf == rt) return -1;
+    return (fr ? 0 : 2) + (lf ? 0 : 1);
+}
+struct PrimCls { std::string all; std::vector<std::string> w; int corner = -1; bool wheelish = false, glass = false, lamp = false, paintName = false, fork = false; int axle = -1; int lampKind = 0; };
+// Begleitdatei: "wheels": ["teilname", ...] (Teilstrings, zaehlen als Rad), "lamps": {"materialname": Art} (1 Brems/Rueck, 2 Blinker, 3 weiss, 4 Scheinwerfer)
+PrimCls classifyPrim(const glb::Model& M, const glb::Prim& P, const nlohmann::json& sc) {
+    PrimCls c;
+    const glb::Material* mt = P.mat >= 0 && P.mat < (int)M.mats.size() ? &M.mats[P.mat] : nullptr;
+    std::string matName = mt ? lower(mt->name) : "";
+    if (sc.contains("lamps") && sc["lamps"].is_object())
+        for (auto it = sc["lamps"].begin(); it != sc["lamps"].end(); ++it)
+            if (lower(it.key()) == matName && it.value().is_number()) c.lampKind = clampv(it.value().get<int>(), 1, 4);
+    for (const auto& n : P.names) { c.all += lower(n); c.all += ' '; }
+    c.all += matName;
+    for (const auto& n : P.names) { auto w = splitWords(n); c.w.insert(c.w.end(), w.begin(), w.end()); }   // Original-Schreibweise (CamelCase)
+    if (mt) { auto w = splitWords(mt->name); c.w.insert(c.w.end(), w.begin(), w.end()); }
+    c.wheelish = (hasSub(c.all, {"wheel", "tire", "tyre", "reifen", "felge", "hubcap", "spoke"}) || hasWord(c.w, {"rim", "rims"})) &&
+                 !hasSub(c.all, {"steering", "lenkrad", "spare", "arch", "wheelhouse", "wheel_house", "wheelwell", "mudguard", "fender"});
+    if (sc.contains("wheels") && sc["wheels"].is_array())
+        for (const auto& w : sc["wheels"]) if (w.is_string() && c.all.find(lower(w.get<std::string>())) != std::string::npos) c.wheelish = true;
+    if (c.wheelish) {
+        for (const auto& n : P.names) { int k = wheelCorner(n); if (k >= 0) { c.corner = k; break; } }
+        if (c.corner < 0) c.corner = cornerOfWords(c.w);
+        if (hasWord(c.w, {"front", "vorne", "vorn", "f"})) c.axle = 0;
+        else if (hasWord(c.w, {"rear", "back", "hinten", "r", "b"})) c.axle = 1;
+    }
+    float emis = mt ? std::max(mt->emissive[0], std::max(mt->emissive[1], mt->emissive[2])) : 0.0f;
+    bool lightName = hasSub(c.all, {"headlight", "head_light", "taillight", "tail_light", "brakelight", "brake_light", "indicator", "blinker", "turn_signal",
+                                    "turnsignal", "scheinwerfer", "rueckleucht", "lamp", "stoplight", "stop_light", "reverse_light", "reverselight", "foglight",
+                                    "fog_light", "drl", "running_light"});
+    bool glassName = hasSub(c.all, {"glass", "window", "windshield", "windscreen", "scheibe", "glas"});
+    bool clear = mt && (mt->transmission || (mt->alphaMode == 2 && mt->base[3] < 0.95f));
+    bool inside = hasSub(c.all, {"interior", "dashboard", "cockpit", "innenraum"});   // leuchtende Anzeigen im Innenraum sind keine Fahrzeugleuchten
+    // Leuchte: leuchtet selbst, Lichtname am Glas/Streuscheibe, oder das Material selbst ist nach einer Leuchte benannt ("lights glass", "turn_signal")
+    bool matLight = hasSub(matName, {"headlight", "taillight", "tail_light", "brake", "indicator", "blinker", "signal", "stoplight", "reverse", "drl", "foglight"}) ||
+                    (hasWord(splitWords(matName), {"light", "lights", "lamp", "lamps"}) && glassName);
+    c.lamp = c.lampKind > 0 || (!c.wheelish && !inside && (emis > 0.05f || matLight || (lightName && (glassName || clear || hasSub(c.all, {"lens", "bulb", "led", "emiss"})))));
+    c.glass = !c.wheelish && !c.lamp && (clear || glassName);
+    c.paintName = !c.wheelish && !c.glass && !c.lamp && (hasSub(matName, {"paint", "lack", "bodycolor", "body_color", "carpaint"}) || hasWord(splitWords(matName), {"body"}));
+    c.fork = hasSub(c.all, {"fork", "handlebar", "handle_bar", "steer", "lenker", "gabel", "grip"});
+    return c;
+}
+// Oberflaeche fuer den Fahrzeug-Shader (FLAG_PBR): Metallanteil, Rauheit, Klarlack. Aus den glTF-Werten, sonst nach Material-/Teilnamen
+struct MatP {
+    float v[3] = {0, 0.5f, 0};
+    bool operator==(const MatP& o) const { return std::fabs(v[0] - o.v[0]) < 0.02f && std::fabs(v[1] - o.v[1]) < 0.02f && std::fabs(v[2] - o.v[2]) < 0.02f; }
+};
+MatP surfaceParams(const PrimCls& C, const glb::Material* mt, bool paint, bool glass) {
+    MatP p;
+    auto set = [&](float m, float r, float c) { p.v[0] = m; p.v[1] = r; p.v[2] = c; };
+    const std::string& n = C.all;
+    if (glass) { set(0, 0.03f, 1); return p; }
+    if (paint) {   // Autolack: leicht metallisch, Klarlack obenauf
+        float r = mt && !mt->mrTexture ? clampv(mt->roughness, 0.12f, 0.45f) : 0.30f;
+        set(0.30f, r, mt && mt->clearcoat > 0 ? std::min(1.0f, mt->clearcoat) : 1.0f);
+        return p;
+    }
+    if (C.lamp || hasSub(n, {"lens", "headlight", "taillight", "reflector"})) { set(0, 0.06f, 1); return p; }
+    if (hasSub(n, {"tire", "tyre", "rubber", "reifen", "tread", "gummi"})) { set(0, 0.88f, 0); return p; }
+    if (hasSub(n, {"chrome", "chrom", "mirror", "spiegel", "blesk"})) { set(1, hasSub(n, {"scuff"}) ? 0.34f : 0.17f, 0); return p; }   // nicht spiegelglatt: sonst flimmernde, unecht helle Kanten (Mazda-Felgen, Zierleisten)
+    if (hasSub(n, {"alu", "steel", "stahl", "metal", "felge", "disc", "exhaust", "auspuff"}) || hasWord(C.w, {"rim", "rims", "rim1", "rim2"})) { set(1, hasSub(n, {"scuff", "brushed", "black"}) ? 0.38f : 0.22f, 0); return p; }
+    if (hasSub(n, {"leather", "fabric", "seat", "interior", "carpet", "floormat", "leder", "stoff"})) { set(0, 0.82f, 0); return p; }
+    if (hasSub(n, {"plastic", "kunststoff", "trim", "grill", "gasket", "rubber"})) { set(0, 0.55f, 0.1f); return p; }
+    if (mt && !mt->mrTexture) { set(clampv(mt->metallic, 0.0f, 1.0f), clampv(mt->roughness, 0.05f, 1.0f), clampv(mt->clearcoat, 0.0f, 1.0f)); return p; }
+    set(0, 0.6f, 0.05f);
+    return p;
+}
+// Mittelwert eines Bildes (fuer die Grundfarbe texturierter Materialien)
+Vec3 imageAvg(const glb::Image& im) {
+    if (im.w <= 0) return {1, 1, 1};
+    double s[3] = {0, 0, 0};
+    size_t n = (size_t)im.w * im.h, step = std::max<size_t>(1, n / 4096), cnt = 0;
+    for (size_t i = 0; i < n; i += step, cnt++) for (int c = 0; c < 3; c++) s[c] += im.rgba[i * 4 + c];
+    return {(float)(s[0] / cnt / 255.0), (float)(s[1] / cnt / 255.0), (float)(s[2] / cnt / 255.0)};
+}
+Vec3 sampleImage(const glb::Image& im, float u, float v) {
+    if (im.w <= 0) return {1, 1, 1};
+    int x = clampv((int)std::floor((u - std::floor(u)) * im.w), 0, im.w - 1), y = clampv((int)std::floor((v - std::floor(v)) * im.h), 0, im.h - 1);
+    const uint8_t* p = &im.rgba[((size_t)y * im.w + x) * 4];
+    return {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f};
+}
+GLuint glTex(const glb::Image& im) {
+    if (im.w <= 0) return 0;
+    GLuint t = gfxTexture(im.rgba.data(), im.w, im.h, 4, true);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    return t;
+}
+// Fahrtrichtung im Modell: aus den Raedern (vorn - hinten), sonst laengste waagrechte Achse (+ nach glTF-Konvention); "forward" in der Begleitdatei gewinnt
+Vec3 modelForward(const glb::Model& M, const std::vector<PrimCls>& cls, const nlohmann::json& sc) {
+    std::string fw = sc.value("forward", "");
+    if (fw == "+z") return {0, 0, 1};
+    if (fw == "-z") return {0, 0, -1};
+    if (fw == "+x") return {1, 0, 0};
+    if (fw == "-x") return {-1, 0, 0};
+    Vec3 fs{}, bs{};
+    int nf = 0, nb = 0;
+    Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+    for (size_t i = 0; i < M.prims.size(); i++) {
+        const glb::Prim& P = M.prims[i];
+        Vec3 c{};
+        for (const Vec3& p : P.p) {
+            c += p;
+            lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+            hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+        }
+        c = c * (1.0f / std::max<size_t>(1, P.p.size()));
+        bool front = cls[i].corner == 0 || cls[i].corner == 1 || (cls[i].corner < 0 && cls[i].axle == 0);
+        bool rear = cls[i].corner == 2 || cls[i].corner == 3 || (cls[i].corner < 0 && cls[i].axle == 1);
+        if (cls[i].wheelish && front) { fs += c; nf++; }
+        if (cls[i].wheelish && rear) { bs += c; nb++; }
+    }
+    if (nf && nb) {
+        Vec3 d = fs * (1.0f / nf) - bs * (1.0f / nb);
+        d.y = 0;
+        if (length(d) > 1e-4f) return normalize(d);
+    }
+    return (hi.z - lo.z) >= (hi.x - lo.x) ? Vec3{0, 0, 1} : Vec3{1, 0, 0};
+}
+
+// Detailstufe: Eckpunkte in Wuerfeln der Kantenlaenge cell zusammenfassen, zusammengefallene Dreiecke weglassen.
+// Lage und Normale = Mittel des Wuerfels, Texturkoordinaten und Farbe bleiben je Eckpunkt (Textur verrutscht kaum).
+std::vector<Vertex> decimate(const std::vector<Vertex>& in, float cell) {
+    struct Cl { double p[3] = {0, 0, 0}, n[3] = {0, 0, 0}; int cnt = 0; };
+    std::unordered_map<uint64_t, int> idx;
+    std::vector<Cl> cl;
+    std::vector<int> map(in.size());
+    for (size_t i = 0; i < in.size(); i++) {
+        auto q = [&](float v) { return (uint64_t)((int64_t)std::floor(v / cell) + (1 << 20)) & 0x1FFFFF; };
+        uint64_t key = q(in[i].p[0]) | (q(in[i].p[1]) << 21) | (q(in[i].p[2]) << 42);
+        auto it = idx.find(key);
+        int id;
+        if (it == idx.end()) { id = (int)cl.size(); idx.emplace(key, id); cl.emplace_back(); } else id = it->second;
+        Cl& c = cl[id];
+        for (int k = 0; k < 3; k++) { c.p[k] += in[i].p[k]; c.n[k] += in[i].n[k]; }
+        c.cnt++;
+        map[i] = id;
+    }
+    std::vector<Vertex> out;
+    out.reserve(in.size() / 3);
+    for (size_t i = 0; i + 2 < in.size(); i += 3) {
+        int a = map[i], b = map[i + 1], c = map[i + 2];
+        if (a == b || b == c || a == c) continue;
+        for (int k = 0; k < 3; k++) {
+            const Cl& C = cl[map[i + k]];
+            Vertex v = in[i + k];
+            Vec3 nn = normalize(Vec3{(float)C.n[0], (float)C.n[1], (float)C.n[2]});
+            for (int j = 0; j < 3; j++) v.p[j] = (float)(C.p[j] / C.cnt);
+            v.n[0] = nn.x; v.n[1] = nn.y; v.n[2] = nn.z;
+            out.push_back(v);
+        }
+    }
+    return out;
+}
+
+bool loadGlbCar(ObjCar& m) {
+    glb::Model M;
+    std::string err;
+    if (!glb::load(m.file, M, err)) { logMsg("Auto-Modell %s: %s", m.file.c_str(), err.c_str()); return false; }
+    nlohmann::json sc = sidecarOf(m.file);
+    std::vector<PrimCls> cls;
+    for (const glb::Prim& P : M.prims) cls.push_back(classifyPrim(M, P, sc));
+    Vec3 F = modelForward(M, cls, sc), R = cross(F, Vec3{0, 1, 0});
+    auto toCar = [&](Vec3 p) { return Vec3{dot(p, R), p.y, -dot(p, F)}; };
+    Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+    for (const glb::Prim& P : M.prims)
+        for (const Vec3& p : P.p) { Vec3 c = toCar(p); lo = {std::min(lo.x, c.x), std::min(lo.y, c.y), std::min(lo.z, c.z)}; hi = {std::max(hi.x, c.x), std::max(hi.y, c.y), std::max(hi.z, c.z)}; }
+    float L = sc.value("length", targetLength(m.name));
+    float s = L / std::max(0.01f, hi.z - lo.z);   // echte Proportionen: gleichmaessig skalieren
+    float zc = (lo.z + hi.z) * 0.5f, xc = (lo.x + hi.x) * 0.5f;
+    auto place = [&](Vec3 c) { return Vec3{(c.x - xc) * s, (c.y - lo.y) * s - 0.525f, (c.z - zc) * s + 0.14f}; };
+
+    // Effektive Farbe je Material (Faktor * Bildmittel) und Flaechen fuer die Lackwahl
+    std::vector<Vec3> matCol(M.mats.size(), Vec3{1, 1, 1});
+    for (size_t i = 0; i < M.mats.size(); i++) {
+        const glb::Material& mt = M.mats[i];
+        Vec3 a = mt.image >= 0 ? imageAvg(M.images[mt.image]) : Vec3{1, 1, 1};
+        matCol[i] = {mt.base[0] * a.x, mt.base[1] * a.y, mt.base[2] * a.z};
+    }
+    std::vector<double> matArea(M.mats.size() + 1, 0.0);
+    for (size_t i = 0; i < M.prims.size(); i++) {
+        const glb::Prim& P = M.prims[i];
+        if (cls[i].wheelish || cls[i].glass || cls[i].lamp) continue;
+        for (size_t t = 0; t + 2 < P.idx.size(); t += 3)
+            matArea[P.mat + 1] += length(cross(P.p[P.idx[t + 1]] - P.p[P.idx[t]], P.p[P.idx[t + 2]] - P.p[P.idx[t]])) * 0.5;
+    }
+    // Lack: Materialname (Begleitdatei "paint", sonst ...paint/lack/body), sonst das groesste deutlich farbige Material
+    std::vector<char> isPaintMat(M.mats.size(), 0);
+    std::string paintSel = lower(sc.value("paint", ""));
+    bool anyPaint = false;
+    for (int pass = 0; pass < 2 && !anyPaint && !paintSel.empty(); pass++)   // erst exakter Name, sonst Teilstring
+        for (size_t i = 0; i < M.mats.size(); i++) {
+            std::string mn = lower(M.mats[i].name);
+            if (pass == 0 ? mn == paintSel : mn.find(paintSel) != std::string::npos) { isPaintMat[i] = 1; anyPaint = true; }
+        }
+    if (!anyPaint && paintSel.empty())
+        for (size_t i = 0; i < M.prims.size(); i++) if (cls[i].paintName && M.prims[i].mat >= 0) { isPaintMat[M.prims[i].mat] = 1; anyPaint = true; }
+    if (!anyPaint && paintSel.empty()) {
+        int best = -1;
+        for (size_t i = 0; i < M.mats.size(); i++) {
+            Color c{(uint8_t)clampv(matCol[i].x * 255, 0.0f, 255.0f), (uint8_t)clampv(matCol[i].y * 255, 0.0f, 255.0f), (uint8_t)clampv(matCol[i].z * 255, 0.0f, 255.0f), 255};
+            float h, sa, va;
+            rgbToHsv(c, h, sa, va);
+            if (sa > 0.3f && va > 0.2f && (best < 0 || matArea[i + 1] > matArea[best + 1])) best = (int)i;
+        }
+        if (best >= 0) { isPaintMat[best] = 1; anyPaint = true; }
+    }
+    if (anyPaint) {
+        double sr = 0, sg = 0, sb = 0, sw = 0;
+        for (size_t i = 0; i < M.mats.size(); i++) if (isPaintMat[i]) { double a = matArea[i + 1] + 1e-6; sr += matCol[i].x * a; sg += matCol[i].y * a; sb += matCol[i].z * a; sw += a; }
+        m.ref = Color{(uint8_t)clampv((float)(sr / sw) * 255.0f, 0.0f, 255.0f), (uint8_t)clampv((float)(sg / sw) * 255.0f, 0.0f, 255.0f), (uint8_t)clampv((float)(sb / sw) * 255.0f, 0.0f, 255.0f), 255};
+        m.hasPaint = true;
+    }
+
+    // Raeder: benannte Ecke, sonst je Dreieck nach Lage (vorn/hinten, links/rechts um die Mitte aller Radteile)
+    Vec3 wsum{};
+    double wn = 0;
+    for (size_t i = 0; i < M.prims.size(); i++) if (cls[i].wheelish) for (const Vec3& p : M.prims[i].p) { wsum += toCar(p); wn++; }
+    Vec3 wmid = wn > 0 ? wsum * (float)(1.0 / wn) : Vec3{xc, 0, zc};
+    auto triCorner = [&](size_t pi, Vec3 cc) {
+        if (cls[pi].corner >= 0) return cls[pi].corner;
+        bool front = cls[pi].axle == 0 ? true : (cls[pi].axle == 1 ? false : cc.z < wmid.z);
+        return (front ? 0 : 2) + (cc.x < wmid.x ? 0 : 1);
+    };
+    Vec3 wlo[4], whi[4];
+    bool wany[4] = {false, false, false, false};
+    for (int i = 0; i < 4; i++) { wlo[i] = {1e9f, 1e9f, 1e9f}; whi[i] = {-1e9f, -1e9f, -1e9f}; }
+    for (size_t pi = 0; pi < M.prims.size(); pi++) {
+        if (!cls[pi].wheelish) continue;
+        const glb::Prim& P = M.prims[pi];
+        for (size_t t = 0; t + 2 < P.idx.size(); t += 3) {
+            Vec3 a = toCar(P.p[P.idx[t]]), b = toCar(P.p[P.idx[t + 1]]), c = toCar(P.p[P.idx[t + 2]]);
+            int k = triCorner(pi, (a + b + c) * (1.0f / 3));
+            wany[k] = true;
+            for (Vec3 q : {a, b, c}) { wlo[k] = {std::min(wlo[k].x, q.x), std::min(wlo[k].y, q.y), std::min(wlo[k].z, q.z)}; whi[k] = {std::max(whi[k].x, q.x), std::max(whi[k].y, q.y), std::max(whi[k].z, q.z)}; }
+        }
+    }
+    bool wheelsOk = wany[0] && wany[1] && wany[2] && wany[3];
+    if (wheelsOk) for (int i = 0; i < 4; i++) m.wc[i] = place((wlo[i] + whi[i]) * 0.5f);
+
+    // Teile bauen: gruppiert nach (Klasse, Rad, Bild, Alpha-Test)
+    std::vector<GLuint> texOf(M.images.size(), 0);
+    struct Key { int cls, wheel, img; bool at; MatP mp; };
+    std::vector<Key> keys;
+    std::vector<std::vector<Vertex>> verts;
+    auto bucket = [&](Key k) -> std::vector<Vertex>& {
+        for (size_t i = 0; i < keys.size(); i++) if (keys[i].cls == k.cls && keys[i].wheel == k.wheel && keys[i].img == k.img && keys[i].at == k.at && keys[i].mp == k.mp) return verts[i];
+        keys.push_back(k); verts.emplace_back();
+        return verts.back();
+    };
+    m.lamps.clear();
+    m.surf.clear();
+    Vec3 plo{1e9f, 1e9f, 1e9f}, phi{-1e9f, -1e9f, -1e9f};
+    size_t tris = 0;
+    for (size_t pi = 0; pi < M.prims.size(); pi++) {
+        const glb::Prim& P = M.prims[pi];
+        const PrimCls& C = cls[pi];
+        const glb::Material* mt = P.mat >= 0 && P.mat < (int)M.mats.size() ? &M.mats[P.mat] : nullptr;
+        int img = mt && !P.uv.empty() ? mt->image : -1;
+        bool paint = mt && isPaintMat[P.mat] && !C.wheelish && !C.glass && !C.lamp;
+        int klass = C.glass ? 2 : (paint ? 1 : 0);
+        float br = mt ? mt->base[0] : 0.8f, bg = mt ? mt->base[1] : 0.8f, bb = mt ? mt->base[2] : 0.8f, ba = mt ? mt->base[3] : 1.0f;
+        Color col{(uint8_t)clampv(br * 255, 0.0f, 255.0f), (uint8_t)clampv(bg * 255, 0.0f, 255.0f), (uint8_t)clampv(bb * 255, 0.0f, 255.0f), 255};
+        if (paint) col = Color{(uint8_t)std::min(255.0f, col.r / (m.ref.r * 1.4f + 1.0f) * 255.0f), (uint8_t)std::min(255.0f, col.g / (m.ref.g * 1.4f + 1.0f) * 255.0f),
+                               (uint8_t)std::min(255.0f, col.b / (m.ref.b * 1.4f + 1.0f) * 255.0f), 255};
+        if (C.glass) col.a = (uint8_t)clampv(std::min(ba, 0.5f) * 255.0f, 70.0f, 140.0f);
+        bool at = mt && mt->alphaMode == 1;
+        MatP mp = surfaceParams(C, mt, paint, C.glass);
+        for (size_t t = 0; t + 2 < P.idx.size(); t += 3) {
+            uint32_t ix[3] = {P.idx[t], P.idx[t + 1], P.idx[t + 2]};
+            Vec3 cc[3], pp[3];
+            for (int q = 0; q < 3; q++) { cc[q] = toCar(P.p[ix[q]]); pp[q] = place(cc[q]); }
+            Vec3 flat = normalize(cross(pp[1] - pp[0], pp[2] - pp[0]));
+            tris++;
+            if (C.lamp) {
+                LampTri lt;
+                for (int q = 0; q < 3; q++) lt.p[q] = pp[q];
+                lt.n = flat;
+                lt.x = (pp[0].x + pp[1].x + pp[2].x) / 3; lt.z = (pp[0].z + pp[1].z + pp[2].z) / 3;
+                int lk = C.lampKind > 0 ? C.lampKind : lampKind(C.all);
+                if (C.lampKind == 0 && (lk == 0 || lk == 3)) {   // nach Farbe: rot = Brems-/Ruecklicht, orange = Blinker, sonst weiss (vorn Scheinwerfer)
+                    Vec3 cl{br, bg, bb};
+                    if (img >= 0) { Vec3 sm = sampleImage(M.images[img], (P.uv[ix[0] * 2] + P.uv[ix[1] * 2] + P.uv[ix[2] * 2]) / 3, (P.uv[ix[0] * 2 + 1] + P.uv[ix[1] * 2 + 1] + P.uv[ix[2] * 2 + 1]) / 3); cl = {cl.x * sm.x, cl.y * sm.y, cl.z * sm.z}; }
+                    if (mt) cl += Vec3{mt->emissive[0], mt->emissive[1], mt->emissive[2]};
+                    if (hasSub(C.all, {"indicator", "blinker", "turn", "signal"}) || (cl.x > 0.4f && cl.y > cl.x * 0.35f && cl.y < cl.x * 0.85f && cl.z < cl.x * 0.35f)) lk = 2;
+                    else if (hasSub(C.all, {"brake", "tail", "rear", "rueck", "stop", "red"}) || (cl.x > cl.y * 1.6f && cl.x > cl.z * 1.6f)) lk = 1;
+                    else lk = lt.z < 0.14f ? 4 : 3;
+                }
+                lt.kind = lk;
+                m.lamps.push_back(lt);
+                continue;
+            }
+            int wheel = -1;
+            if (C.wheelish && wheelsOk) wheel = triCorner(pi, (cc[0] + cc[1] + cc[2]) * (1.0f / 3));
+            std::vector<Vertex>& dst = bucket({klass, wheel, img, at, mp});
+            for (int q = 0; q < 3; q++) {
+                Vec3 nn = P.n.empty() ? flat : normalize(toCar(P.n[ix[q]]));
+                float u = img >= 0 ? P.uv[ix[q] * 2] : 0.0f, v = img >= 0 ? P.uv[ix[q] * 2 + 1] : 0.0f;
+                dst.push_back({{pp[q].x, pp[q].y, pp[q].z}, {nn.x, nn.y, nn.z}, {u, v}, col});
+                plo = {std::min(plo.x, pp[q].x), std::min(plo.y, pp[q].y), std::min(plo.z, pp[q].z)};
+                phi = {std::max(phi.x, pp[q].x), std::max(phi.y, pp[q].y), std::max(phi.z, pp[q].z)};
+                if (klass != 2 && wheel < 0) m.surf.push_back(pp[q]);
+            }
+        }
+    }
+    for (size_t i = 0; i < keys.size(); i++) {
+        if (verts[i].empty()) continue;
+        ObjCar::TexPart tp;
+        tp.mesh.create(verts[i].data(), (int)verts[i].size());
+        for (int l = 0; l < 2; l++) {   // Detailstufen fuer entfernte Autos (Verkehr)
+            std::vector<Vertex> d = decimate(verts[i], l == 0 ? 0.035f : 0.10f);
+            if (!d.empty()) tp.lod[l].create(d.data(), (int)d.size());
+        }
+        if (keys[i].img >= 0) { if (!texOf[keys[i].img]) texOf[keys[i].img] = glTex(M.images[keys[i].img]); tp.tex = texOf[keys[i].img]; }
+        tp.cls = keys[i].cls; tp.wheel = keys[i].wheel; tp.atest = keys[i].at;
+        for (int q = 0; q < 3; q++) tp.mat[q] = keys[i].mp.v[q];
+        m.parts.push_back(std::move(tp));
+    }
+    m.hasWheels = wheelsOk;
+    m.hasLamps = !m.lamps.empty();
+    m.tris = (int)tris;
+    m.lo = plo; m.hi = phi;
+    {   // Insassen: Dachhoehe ueber dem Fahrersitz (hoechster Karosseriepunkt dort); der Kopf (Oberkante ca. 0,92) bleibt 6 cm darunter
+        float roof = -1e9f;
+        for (const Vec3& p : m.surf) if (std::fabs(p.x + 0.38f) < 0.25f && std::fabs(p.z - 0.31f) < 0.35f) roof = std::max(roof, p.y);
+        if (roof > -1e8f) m.occScale = clampv((roof - 0.06f - m.occBase) / (0.92f - m.occBase), 0.6f, 1.0f);
+    }
+    std::string credit = sc.value("credit", "");
+    logMsg("Auto-Modell %s (glTF): %d Dreiecke, %d Teile, %d Texturen, %.2f x %.2f x %.2f m, Raeder: %s, Lack: %s, Leuchten: %d%s%s", m.name.c_str(), (int)tris,
+           (int)m.parts.size(), (int)M.images.size(), phi.x - plo.x, phi.y - plo.y, phi.z - plo.z, wheelsOk ? "ja" : "nein", m.hasPaint ? "ja" : "nein", (int)m.lamps.size(),
+           credit.empty() ? "" : " - ", credit.c_str());
+    return !m.parts.empty();
+}
+
 ObjCar* objCarAt(int i) {
     if (i < 0 || i >= (int)objCars.size()) return nullptr;
     ObjCar& m = objCars[i];
-    if (!m.tried) { m.tried = true; m.ok = loadObjCar(m); if (!m.ok) logMsg("Auto-Modell %s konnte nicht geladen werden", m.name.c_str()); }
+    if (!m.tried) {
+        m.tried = true;
+        std::string ext = lower(std::filesystem::path(m.file).extension().string());
+        m.ok = (ext == ".glb" || ext == ".gltf") ? loadGlbCar(m) : loadObjCar(m);
+        if (!m.ok) logMsg("Auto-Modell %s konnte nicht geladen werden", m.name.c_str());
+    }
     return m.ok ? &m : nullptr;
+}
+
+// Modelldateien eines Ordners: Name -> Pfad (glTF vor .obj, wenn es beide gibt). glTF darf auch in einem eigenen Unterordner liegen
+// (assets/cars/<name>/scene.gltf, wie aus Sketchfab entpackt); der Name ist dann der Ordnername.
+std::vector<std::pair<std::string, std::string>> scanModels(const char* dir, bool withObj) {
+    std::vector<std::pair<std::string, std::string>> out;
+    std::error_code ec;
+    auto add = [&](const std::string& name, const std::string& path, bool gl) {
+        for (auto& o : out) if (o.first == name) { if (gl) o.second = path; return; }
+        out.push_back({name, path});
+    };
+    for (auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        std::string ext = lower(e.path().extension().string());
+        if (e.is_regular_file(ec)) {
+            if (ext == ".glb" || ext == ".gltf") add(e.path().stem().string(), e.path().generic_string(), true);
+            else if (withObj && ext == ".obj") add(e.path().stem().string(), e.path().generic_string(), false);
+        } else if (e.is_directory(ec)) {
+            for (auto& f : std::filesystem::directory_iterator(e.path(), ec)) {
+                std::string fx = lower(f.path().extension().string());
+                if (fx == ".glb" || fx == ".gltf") { add(e.path().filename().string(), f.path().generic_string(), true); break; }
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 void scanCars() {
     objCars.clear();
-    std::error_code ec;
-    std::vector<std::string> names;
-    for (auto& e : std::filesystem::directory_iterator("assets/cars", ec))
-        if (e.path().extension() == ".obj") names.push_back(e.path().stem().string());
-    std::sort(names.begin(), names.end());
-    for (auto& n : names) { ObjCar c; c.name = n; objCars.push_back(std::move(c)); }
+    for (auto& nm : scanModels("assets/cars", true)) { ObjCar c; c.name = nm.first; c.file = nm.second; objCars.push_back(std::move(c)); }
     carModelSel = -1;
     if (cfg.carModel == "builtin") return;
     for (int i = 0; i < (int)objCars.size(); i++) if (objCars[i].name == cfg.carModel) carModelSel = i;
     if (carModelSel < 0 && !objCars.empty()) carModelSel = 0;
 }
+
+// ---------- glTF-Zweiraeder (assets/bikes): Moped (kind 1) und Motorrad (kind 2) ----------
+// Koordinaten wie das selbst gebaute Moped: vorwaerts -z, Boden y = -0.525, Mitte zwischen den Raedern bei z = 0.
+struct GlbBike {
+    std::string name, file;
+    int kind = 2;
+    bool tried = false, ok = false, rider = true, hasPaint = false, wheelsOk = false;
+    struct Part { Mesh mesh; GLuint tex = 0; int role = 0; bool paint = false, glass = false, atest = false; float mat[3] = {0, 0.5f, 0}; };   // role: 0 Rahmen, 1 Lenkung, 2 Vorderrad, 3 Hinterrad
+    std::vector<Part> parts;
+    std::vector<LampTri> lamps[2];   // [0] am Rahmen, [1] an der Lenkung
+    std::vector<LampSpot> spots[2];  // Lichtschein dazu
+    Vec3 wF{0, -0.223f, -0.64f}, wR{0, -0.223f, 0.64f};
+    float pivotZ = -0.52f;
+    Vec3 lo, hi, forkLo, forkHi;
+    Color ref{200, 30, 40, 255};
+};
+std::vector<GlbBike> glbBikes;
+
+bool loadGlbBike(GlbBike& b) {
+    glb::Model M;
+    std::string err;
+    if (!glb::load(b.file, M, err)) { logMsg("Zweirad-Modell %s: %s", b.file.c_str(), err.c_str()); return false; }
+    nlohmann::json sc = sidecarOf(b.file);
+    b.rider = sc.value("rider", true);
+    std::vector<PrimCls> cls;
+    for (const glb::Prim& P : M.prims) cls.push_back(classifyPrim(M, P, sc));
+    Vec3 F = modelForward(M, cls, sc), R = cross(F, Vec3{0, 1, 0});
+    auto toB = [&](Vec3 p) { return Vec3{dot(p, R), p.y, -dot(p, F)}; };
+    Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+    for (const glb::Prim& P : M.prims)
+        for (const Vec3& p : P.p) { Vec3 c = toB(p); lo = {std::min(lo.x, c.x), std::min(lo.y, c.y), std::min(lo.z, c.z)}; hi = {std::max(hi.x, c.x), std::max(hi.y, c.y), std::max(hi.z, c.z)}; }
+    float L = sc.value("length", b.kind == 1 ? 1.85f : 2.10f);
+    float s = L / std::max(0.01f, hi.z - lo.z), xc = (lo.x + hi.x) * 0.5f;
+    // Rad je Dreieck: benannte Achse, sonst vordere/hintere Haelfte
+    float zmid = (lo.z + hi.z) * 0.5f;
+    auto wheelOf = [&](size_t pi, Vec3 cc) { if (cls[pi].axle == 0 || cls[pi].corner == 0 || cls[pi].corner == 1) return 2; if (cls[pi].axle == 1 || cls[pi].corner >= 2) return 3; return cc.z < zmid ? 2 : 3; };
+    Vec3 wlo[2] = {{1e9f, 1e9f, 1e9f}, {1e9f, 1e9f, 1e9f}}, whi[2] = {{-1e9f, -1e9f, -1e9f}, {-1e9f, -1e9f, -1e9f}};
+    bool wany[2] = {false, false};
+    for (size_t pi = 0; pi < M.prims.size(); pi++) {
+        if (!cls[pi].wheelish) continue;
+        const glb::Prim& P = M.prims[pi];
+        for (size_t t = 0; t + 2 < P.idx.size(); t += 3) {
+            Vec3 a = toB(P.p[P.idx[t]]), c2 = toB(P.p[P.idx[t + 1]]), d = toB(P.p[P.idx[t + 2]]);
+            int k = wheelOf(pi, (a + c2 + d) * (1.0f / 3)) - 2;
+            wany[k] = true;
+            for (Vec3 q : {a, c2, d}) { wlo[k] = {std::min(wlo[k].x, q.x), std::min(wlo[k].y, q.y), std::min(wlo[k].z, q.z)}; whi[k] = {std::max(whi[k].x, q.x), std::max(whi[k].y, q.y), std::max(whi[k].z, q.z)}; }
+        }
+    }
+    b.wheelsOk = wany[0] && wany[1];
+    float zc = b.wheelsOk ? ((wlo[0].z + whi[0].z) * 0.5f + (wlo[1].z + whi[1].z) * 0.5f) * 0.5f : zmid;
+    auto place = [&](Vec3 c) { return Vec3{(c.x - xc) * s, (c.y - lo.y) * s - 0.525f, (c.z - zc) * s}; };
+    if (b.wheelsOk) { b.wF = place((wlo[0] + whi[0]) * 0.5f); b.wR = place((wlo[1] + whi[1]) * 0.5f); }
+    // Lack wie beim Auto: Name, sonst groesstes farbiges Material
+    std::string paintSel = lower(sc.value("paint", ""));
+    std::vector<char> isPaint(M.mats.size(), 0);
+    bool anyPaint = false;
+    for (int pass = 0; pass < 2 && !anyPaint && !paintSel.empty(); pass++)   // erst exakter Name, sonst Teilstring
+        for (size_t i = 0; i < M.mats.size(); i++) {
+            std::string mn = lower(M.mats[i].name);
+            if (pass == 0 ? mn == paintSel : mn.find(paintSel) != std::string::npos) { isPaint[i] = 1; anyPaint = true; }
+        }
+    if (paintSel.empty()) for (size_t i = 0; i < M.prims.size(); i++) if (cls[i].paintName && M.prims[i].mat >= 0) { isPaint[M.prims[i].mat] = 1; anyPaint = true; }
+    if (anyPaint) {
+        Vec3 sum{};
+        int n = 0;
+        for (size_t i = 0; i < M.mats.size(); i++) if (isPaint[i]) { Vec3 a = M.mats[i].image >= 0 ? imageAvg(M.images[M.mats[i].image]) : Vec3{1, 1, 1}; sum += Vec3{M.mats[i].base[0] * a.x, M.mats[i].base[1] * a.y, M.mats[i].base[2] * a.z}; n++; }
+        sum = sum * (1.0f / n);
+        b.ref = Color{(uint8_t)clampv(sum.x * 255, 0.0f, 255.0f), (uint8_t)clampv(sum.y * 255, 0.0f, 255.0f), (uint8_t)clampv(sum.z * 255, 0.0f, 255.0f), 255};
+        b.hasPaint = true;
+    }
+    std::vector<GLuint> texOf(M.images.size(), 0);
+    struct Key { int role, img; bool paint, glass, at; MatP mp; };
+    std::vector<Key> keys;
+    std::vector<std::vector<Vertex>> verts;
+    b.lo = {1e9f, 1e9f, 1e9f}; b.hi = {-1e9f, -1e9f, -1e9f}; b.forkLo = {1e9f, 1e9f, 1e9f}; b.forkHi = {-1e9f, -1e9f, -1e9f};
+    for (size_t pi = 0; pi < M.prims.size(); pi++) {
+        const glb::Prim& P = M.prims[pi];
+        const PrimCls& C = cls[pi];
+        const glb::Material* mt = P.mat >= 0 && P.mat < (int)M.mats.size() ? &M.mats[P.mat] : nullptr;
+        int img = mt && !P.uv.empty() ? mt->image : -1;
+        bool paint = mt && isPaint[P.mat] && !C.wheelish && !C.glass && !C.lamp;
+        Color col{(uint8_t)clampv((mt ? mt->base[0] : 0.8f) * 255, 0.0f, 255.0f), (uint8_t)clampv((mt ? mt->base[1] : 0.8f) * 255, 0.0f, 255.0f), (uint8_t)clampv((mt ? mt->base[2] : 0.8f) * 255, 0.0f, 255.0f), 255};
+        if (paint) col = Color{(uint8_t)std::min(255.0f, col.r / (b.ref.r + 1.0f) * 255.0f), (uint8_t)std::min(255.0f, col.g / (b.ref.g + 1.0f) * 255.0f), (uint8_t)std::min(255.0f, col.b / (b.ref.b + 1.0f) * 255.0f), 255};
+        if (C.glass) col.a = 110;
+        bool at = mt && mt->alphaMode == 1;
+        MatP mp = surfaceParams(C, mt, paint, C.glass);
+        for (size_t t = 0; t + 2 < P.idx.size(); t += 3) {
+            uint32_t ix[3] = {P.idx[t], P.idx[t + 1], P.idx[t + 2]};
+            Vec3 cc[3], pp[3];
+            for (int q = 0; q < 3; q++) { cc[q] = toB(P.p[ix[q]]); pp[q] = place(cc[q]); }
+            Vec3 flat = normalize(cross(pp[1] - pp[0], pp[2] - pp[0]));
+            int role = C.wheelish && b.wheelsOk ? wheelOf(pi, (cc[0] + cc[1] + cc[2]) * (1.0f / 3)) : (C.fork ? 1 : 0);
+            for (int q = 0; q < 3; q++) {
+                b.lo = {std::min(b.lo.x, pp[q].x), std::min(b.lo.y, pp[q].y), std::min(b.lo.z, pp[q].z)};
+                b.hi = {std::max(b.hi.x, pp[q].x), std::max(b.hi.y, pp[q].y), std::max(b.hi.z, pp[q].z)};
+                if (role == 1) { b.forkLo = {std::min(b.forkLo.x, pp[q].x), std::min(b.forkLo.y, pp[q].y), std::min(b.forkLo.z, pp[q].z)}; b.forkHi = {std::max(b.forkHi.x, pp[q].x), std::max(b.forkHi.y, pp[q].y), std::max(b.forkHi.z, pp[q].z)}; }
+            }
+            if (C.lamp) {
+                LampTri lt;
+                for (int q = 0; q < 3; q++) lt.p[q] = pp[q];
+                lt.n = flat;
+                lt.x = (pp[0].x + pp[1].x + pp[2].x) / 3; lt.z = (pp[0].z + pp[1].z + pp[2].z) / 3;
+                Vec3 cl{mt ? mt->base[0] + mt->emissive[0] : 1.0f, mt ? mt->base[1] + mt->emissive[1] : 1.0f, mt ? mt->base[2] + mt->emissive[2] : 1.0f};
+                if (C.lampKind > 0) lt.kind = C.lampKind;
+                else if (hasSub(C.all, {"indicator", "blinker", "turn", "signal"}) || (cl.x > 0.4f && cl.y > cl.x * 0.35f && cl.y < cl.x * 0.85f && cl.z < cl.x * 0.35f)) lt.kind = 2;
+                else if (hasSub(C.all, {"brake", "tail", "rear", "rueck", "stop", "red"}) || (cl.x > cl.y * 1.6f && cl.x > cl.z * 1.6f) || lt.z > 0) lt.kind = 1;
+                else lt.kind = 4;
+                b.lamps[role == 1 ? 1 : 0].push_back(lt);
+                continue;
+            }
+            size_t ki = keys.size();
+            for (size_t i = 0; i < keys.size(); i++) if (keys[i].role == role && keys[i].img == img && keys[i].paint == paint && keys[i].glass == C.glass && keys[i].at == at && keys[i].mp == mp) { ki = i; break; }
+            if (ki == keys.size()) { keys.push_back({role, img, paint, C.glass, at, mp}); verts.emplace_back(); }
+            for (int q = 0; q < 3; q++) {
+                Vec3 nn = P.n.empty() ? flat : normalize(toB(P.n[ix[q]]));
+                float u = img >= 0 ? P.uv[ix[q] * 2] : 0.0f, v = img >= 0 ? P.uv[ix[q] * 2 + 1] : 0.0f;
+                verts[ki].push_back({{pp[q].x, pp[q].y, pp[q].z}, {nn.x, nn.y, nn.z}, {u, v}, col});
+            }
+        }
+    }
+    // Lenkachse: senkrecht durch die Oberkante der Lenkung (ohne benannte Lenkung: knapp hinter dem Vorderrad)
+    b.pivotZ = b.forkHi.z > b.forkLo.z ? b.forkLo.z + (b.forkHi.z - b.forkLo.z) * 0.6f : b.wF.z + 0.12f;
+    for (int g = 0; g < 2; g++) b.spots[g] = spotsOf(b.lamps[g], 0.0f);
+    if (b.lamps[0].empty() && b.lamps[1].empty()) {   // Ersatzleuchten wie beim Zeichnen: Scheinwerfer vorn an der Lenkung, Ruecklicht am Heck
+        Vec3 fl = b.forkHi.z > b.forkLo.z ? b.forkLo : b.lo, fh = b.forkHi.z > b.forkLo.z ? b.forkHi : b.hi;
+        b.spots[1].push_back({{0, fl.y + (fh.y - fl.y) * 0.62f, fl.z - 0.02f}, {0, 0, -1}, 0.1f, 4, false, 0});
+        b.spots[0].push_back({{0, b.lo.y + (b.hi.y - b.lo.y) * 0.55f, b.hi.z + 0.02f}, {0, 0, 1}, 0.06f, 1, true, 0});
+    }
+    for (size_t i = 0; i < keys.size(); i++) {
+        if (verts[i].empty()) continue;
+        GlbBike::Part pt;
+        pt.mesh.create(verts[i].data(), (int)verts[i].size());
+        if (keys[i].img >= 0) { if (!texOf[keys[i].img]) texOf[keys[i].img] = glTex(M.images[keys[i].img]); pt.tex = texOf[keys[i].img]; }
+        pt.role = keys[i].role; pt.paint = keys[i].paint; pt.glass = keys[i].glass; pt.atest = keys[i].at;
+        for (int q = 0; q < 3; q++) pt.mat[q] = keys[i].mp.v[q];
+        b.parts.push_back(std::move(pt));
+    }
+    std::string credit = sc.value("credit", "");
+    logMsg("Zweirad-Modell %s (%s): %d Teile, Raeder: %s, Lack: %s, Leuchten: %d%s%s", b.name.c_str(), b.kind == 1 ? "Moped" : "Motorrad", (int)b.parts.size(),
+           b.wheelsOk ? "ja" : "nein", b.hasPaint ? "ja" : "nein", (int)(b.lamps[0].size() + b.lamps[1].size()), credit.empty() ? "" : " - ", credit.c_str());
+    return !b.parts.empty();
+}
+void scanBikes() {
+    glbBikes.clear();
+    for (auto& nm : scanModels("assets/bikes", false)) {
+        GlbBike b;
+        b.name = nm.first; b.file = nm.second;
+        std::string n = lower(b.name);
+        b.kind = sidecarOf(b.file).value("kind", hasSub(n, {"moped", "scooter", "roller", "vespa", "mofa", "50"}) ? 1 : 2);
+        glbBikes.push_back(std::move(b));
+    }
+}
+GlbBike* bikeFor(int kind) {
+    for (GlbBike& b : glbBikes) {
+        if (b.kind != kind) continue;
+        if (!b.tried) { b.tried = true; b.ok = loadGlbBike(b); }
+        if (b.ok) return &b;
+    }
+    return nullptr;
+}
 } // namespace
 
 int carModelSel = -1;
+
+// ---------- Motorklang je Fahrzeug ----------
+// Voreinstellung nach Fahrzeugart/Modellname; die Begleitdatei des Modells kann alles ueberschreiben:
+//   "sound": {"cylinders": 6, "diesel": false, "two_stroke": false, "boom": 110, "body": 300, "rasp": 800, "pipe": 0.9,
+//             "muffler": 1.2, "volume": 1.0, "horn": [400, 500], "wav": "motor.wav", "wav_rpm": 2500}
+// "wav" liegt neben der Modelldatei: eine Motoraufnahme als Schleife bei wav_rpm, ersetzt dann den synthetischen Motor.
+static EngineSound presetSound(int kind, const std::string& nameIn) {
+    EngineSound s;
+    std::string n = lower(nameIn);
+    auto set = [&](int cyl, bool diesel, float boom, float body, float rasp, float pipe, float muff, float vol, float h0, float h1) {
+        s.cylinders = cyl; s.diesel = diesel; s.boomHz = boom; s.bodyHz = body; s.raspHz = rasp; s.pipe = pipe; s.muffler = muff; s.volume = vol; s.hornHz[0] = h0; s.hornHz[1] = h1;
+    };
+    if (kind == 1) { set(1, false, 190, 540, 1500, 0.45f, 1.9f, 0.85f, 520, 610); s.twoStroke = true; return s; }   // 50er Zweitakt-Moped: hell, knatternd
+    if (kind == 2) { set(2, false, 105, 360, 1050, 0.70f, 1.6f, 1.05f, 470, 560); return s; }                     // 125er/Twin
+    if (has(n, "delivery")) set(4, true, 72, 205, 480, 1.25f, 0.80f, 1.05f, 360, 430);                           // Transporter-Diesel
+    else if (has(n, "suv-luxury")) set(8, false, 74, 210, 560, 1.15f, 0.90f, 1.05f, 390, 470);                   // V8
+    else if (has(n, "suv")) set(4, true, 82, 225, 520, 1.10f, 0.85f, 1.0f, 400, 480);
+    else if (has(n, "sports") || has(n, "concept")) set(6, false, 125, 340, 900, 0.80f, 1.45f, 1.1f, 440, 530); // Sportauspuff
+    else if (has(n, "police")) set(6, false, 98, 280, 700, 0.95f, 1.15f, 1.0f, 420, 505);
+    else if (has(n, "mazda")) set(4, false, 102, 285, 720, 1.0f, 1.10f, 0.95f, 410, 510);                         // 2,0-l-Vierzylinder
+    return s;
+}
+EngineSound carSoundProfile(int kind) {
+    static int lastKind = -9, lastSel = -9;
+    static EngineSound cached;
+    if (kind == lastKind && (kind != 0 || carModelSel == lastSel)) return cached;
+    lastKind = kind; lastSel = carModelSel;
+    std::string name, file;
+    if (kind == 0 && carModelSel >= 0 && carModelSel < (int)objCars.size()) { name = objCars[carModelSel].name; file = objCars[carModelSel].file; }
+    if (kind > 0) for (const GlbBike& b : glbBikes) if (b.kind == kind) { name = b.name; file = b.file; break; }
+    EngineSound s = presetSound(kind, name);
+    if (!file.empty()) {
+        nlohmann::json sc = sidecarOf(file);
+        if (sc.contains("sound") && sc["sound"].is_object()) {
+            const nlohmann::json& j = sc["sound"];
+            s.cylinders = clampv(j.value("cylinders", s.cylinders), 1, 8);
+            s.diesel = j.value("diesel", s.diesel); s.twoStroke = j.value("two_stroke", s.twoStroke);
+            s.boomHz = j.value("boom", s.boomHz); s.bodyHz = j.value("body", s.bodyHz); s.raspHz = j.value("rasp", s.raspHz);
+            s.pipe = clampv(j.value("pipe", s.pipe), 0.2f, 4.0f); s.muffler = clampv(j.value("muffler", s.muffler), 0.3f, 4.0f);
+            s.volume = clampv(j.value("volume", s.volume), 0.0f, 3.0f);
+            if (j.contains("horn") && j["horn"].is_array() && j["horn"].size() == 2) { s.hornHz[0] = j["horn"][0].get<float>(); s.hornHz[1] = j["horn"][1].get<float>(); }
+            if (j.contains("wav")) s.wav = std::filesystem::path(file).parent_path().generic_string() + "/" + j["wav"].get<std::string>();
+            s.wavRpm = j.value("wav_rpm", s.wavRpm);
+        }
+    }
+    logMsg("Motorklang: %s (%d Zyl.%s%s)%s", name.empty() ? (kind == 1 ? "Moped" : kind == 2 ? "Motorrad" : "Eigenbau") : name.c_str(), s.cylinders,
+           s.twoStroke ? ", Zweitakt" : "", s.diesel ? ", Diesel" : "", s.wav.empty() ? "" : " mit Aufnahme");
+    cached = s;
+    return s;
+}
+
 int carModelCount() { return (int)objCars.size(); }
 const std::string& carModelName(int i) { static const std::string builtin = "Eigenbau"; return i >= 0 && i < (int)objCars.size() ? objCars[i].name : builtin; }
 int carModelFind(const std::string& name) { for (int i = 0; i < (int)objCars.size(); i++) if (objCars[i].name == name) return i; return -1; }
@@ -619,7 +1299,7 @@ void carModelCycle() { carModelSel++; if (carModelSel >= (int)objCars.size()) ca
 
 // ---------- Insassen: Fahrer (und Beifahrer) mit Kopf, Oberkoerper, Armen; wackeln mit der Fahrdynamik ----------
 static Batch occB;
-static void drawOccupants(const CarVisual& v) {
+static void drawOccupants(const CarVisual& v, float base = 0.0f, float k = 1.0f) {   // k < 1: senkrecht gestaucht um base (flache Autos)
     if (!v.driver && !v.passenger) return;
     occB.clear();
     Color skin{232, 188, 158, 255}, hair{58, 40, 30, 255}, pants{40, 46, 66, 255};
@@ -641,7 +1321,7 @@ static void drawOccupants(const CarVisual& v) {
     };
     if (v.driver) person(-0.38f, v.occShirt, v.headYaw, v.headPitch, true);
     if (v.passenger) person(0.38f, Color{(uint8_t)(255 - v.occShirt.r / 2), (uint8_t)(v.occShirt.b), (uint8_t)(v.occShirt.g), 255}, -v.headYaw * 0.5f, 0, false);
-    gfxModel(v.M);
+    gfxModel(k < 0.999f ? mul(v.M, mul(translate({0, base, 0}), mul(scaleM(1, k, 1), translate({0, -base, 0})))) : v.M);
     gfxMode(0, FLAG_LIT | FLAG_FOG);
     occB.draw();
 }
@@ -681,12 +1361,65 @@ static void buildPads(ObjCar& m) {
         }
 }
 
+// Lichtschein aktiver Fahrzeugleuchten: weiche, additive Scheiben zur Kamera (wie die Strassenlaternen), nur wenn die Leuchte zur Kamera zeigt
+static Batch glowB;
+static void drawLampGlow(const CarVisual& v, const Mat4& vp, const Mat4& M, const std::vector<LampSpot>& spots) {
+    if (spots.empty()) return;
+    Vec3 fwd = normalize(Vec3{vp.m[3], vp.m[7], vp.m[11]});
+    Vec3 rt = Vec3{vp.m[0], vp.m[4], vp.m[8]}, up = Vec3{vp.m[1], vp.m[5], vp.m[9]};
+    rt = normalize(rt - fwd * dot(rt, fwd)); up = normalize(up - fwd * dot(up, fwd));
+    float nightK = 0.35f + 0.65f * clampv(envir::night(), 0.0f, 1.0f);
+    glowB.clear();
+    for (const LampSpot& s : spots) {
+        float on = 0;
+        Color c{255, 240, 220, 0};
+        switch (s.kind) {
+        case 1: on = v.brake ? 1.0f : (v.lights ? 0.38f : 0.0f); c = Color{255, 40, 26, 0}; break;
+        case 2: on = (s.x < 0 ? v.blinkL : v.blinkR) ? 0.95f : 0.0f; c = Color{255, 160, 30, 0}; break;
+        case 3: on = s.rear ? (v.reverse ? 0.8f : 0.0f) : (v.lights ? 0.45f : 0.12f); c = Color{240, 244, 255, 0}; break;
+        default: on = v.lights ? 1.0f : 0.0f; c = Color{235, 240, 255, 0}; break;
+        }
+        if (on <= 0) continue;
+        Vec3 p = xformPoint(M, s.c), n = normalize(xformDir(M, s.n));
+        float facing = clampv(-dot(n, fwd) * 1.4f + 0.15f, 0.0f, 1.0f);
+        if (facing <= 0) continue;
+        float d = std::max(0.5f, vp.m[3] * p.x + vp.m[7] * p.y + vp.m[11] * p.z + vp.m[15]);
+        float a = on * facing * (s.kind == 1 && v.brake ? 1.0f : nightK);
+        Vec3 cp = p + n * 0.04f;
+        for (int layer = 0; layer < 2; layer++) {
+            float rad = (layer == 0 ? 0.10f + s.size * 0.7f : 0.35f + s.size * 1.6f) * (s.kind == 4 ? 1.5f : 1.0f) + d * (layer == 0 ? 0.0015f : 0.004f);
+            Color cc = c, ce = c;
+            cc.a = (uint8_t)clampv(a * (layer == 0 ? 230.0f : 95.0f), 0.0f, 255.0f);
+            for (int i = 0; i < 12; i++) {
+                float a0 = i * 6.2832f / 12, a1 = (i + 1) * 6.2832f / 12;
+                Vec3 q0 = cp + (rt * std::cos(a0) + up * std::sin(a0)) * rad, q1 = cp + (rt * std::cos(a1) + up * std::sin(a1)) * rad;
+                glowB.vert(cp, {0, 1, 0}, 0, 0, cc); glowB.vert(q0, {0, 1, 0}, 0, 0, ce); glowB.vert(q1, {0, 1, 0}, 0, 0, ce);
+            }
+        }
+    }
+    if (glowB.v.empty()) return;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    glDepthMask(GL_FALSE);
+    gfxModel(I4);
+    gfxMode(0, 0);
+    gfxBias(4e-5f);   // ragt sonst teils in die eigene Karosserie
+    glowB.draw();
+    gfxBias(0);
+    glDepthMask(GL_TRUE);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_BLEND);
+}
+
 static void drawObjCar(const CarVisual& v, const Mat4& vp, ObjCar& m) {
     gfxMVP(vp);
     gfxBias(0);
+    // Entfernung zur Kamera (Bildtiefe) fuer die Detailstufe
+    float camD = vp.m[3] * v.M.m[12] + vp.m[7] * v.M.m[13] + vp.m[11] * v.M.m[14] + vp.m[15];
+    int lod = camD > 80.0f ? 2 : (camD > 30.0f ? 1 : 0);
     float hw = std::max(std::fabs(m.lo.x), std::fabs(m.hi.x));
     shadow.clear();
-    { float sw = hw * 0.92f; shadow.quad({-sw, -0.525f, m.lo.z + 0.1f}, {sw, -0.525f, m.lo.z + 0.1f}, {sw, -0.525f, m.hi.z - 0.1f}, {-sw, -0.525f, m.hi.z - 0.1f}, {0, 1, 0}, Color{0, 0, 0, 70}); }
+    { float sw = hw * 0.85f; softShadow(shadow, -sw, sw, m.lo.z + 0.25f, m.hi.z - 0.25f, -0.525f, 105); }
     gfxModel(v.M);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -696,23 +1429,42 @@ static void drawObjCar(const CarVisual& v, const Mat4& vp, ObjCar& m) {
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
 
-    if (m.hasPaint) {
-        gfxMode(0, FLAG_LIT | FLAG_FOG | FLAG_GLOSS);
-        Color p = v.tinted ? v.paint : m.ref;
-        gfxTint(p.r / 255.0f * 1.4f, p.g / 255.0f * 1.4f, p.b / 255.0f * 1.4f);
-        m.paint.draw();
-    }
-    gfxMode(0, FLAG_LIT | FLAG_FOG);
-    m.body.draw();
-    if (m.hasWheels)
-        for (int i = 0; i < 4; i++) {
-            bool front = i < 2;
-            Vec3 c = m.wc[i];
-            c.y += v.comp[i] - 0.127f;
-            Mat4 W = mul(v.M, mul(translate(c), mul(rY(front ? -v.steer : 0.0f), mul(rX(-v.wheelRot[i]), translate(Vec3{-m.wc[i].x, -m.wc[i].y, -m.wc[i].z})))));
-            gfxModel(W);
-            m.wheel[i].draw();
+    auto wheelM = [&](int i) {
+        bool front = i < 2;
+        Vec3 c = m.wc[i];
+        c.y += v.comp[i] - 0.127f;
+        return mul(v.M, mul(translate(c), mul(rY(front ? -v.steer : 0.0f), mul(rX(-v.wheelRot[i]), translate(Vec3{-m.wc[i].x, -m.wc[i].y, -m.wc[i].z})))));
+    };
+    Color paintC = v.tinted ? v.paint : m.ref;
+    // glTF-Teil zeichnen (Lack eingefaerbt, Textur und Alpha-Test je Teil)
+    auto drawPart = [&](const ObjCar::TexPart& tp, int extra) {
+        gfxModel(tp.wheel >= 0 && m.hasWheels ? wheelM(tp.wheel) : v.M);
+        gfxMode(0, extra | FLAG_PBR | (tp.tex ? FLAG_TEX : 0) | (tp.atest ? FLAG_ATEST : 0));
+        gfxMaterial(tp.mat[0], tp.mat[1], tp.mat[2], 1.0f);
+        if (tp.cls == 1) gfxTint(paintC.r / 255.0f * 1.4f, paintC.g / 255.0f * 1.4f, paintC.b / 255.0f * 1.4f);
+        if (tp.tex) gfxBindTexture(tp.tex);
+        const Mesh& ms = lod > 0 && tp.lod[lod - 1].count > 0 ? tp.lod[lod - 1] : tp.mesh;
+        ms.draw();
+    };
+    if (!m.parts.empty()) {
+        for (const auto& tp : m.parts) if (tp.cls != 2) drawPart(tp, FLAG_LIT | FLAG_FOG);
+    } else {
+        if (m.hasPaint) {   // .obj-Autos: Lack mit Klarlack, Rest als Kunststoff/Gummi
+            gfxMode(0, FLAG_LIT | FLAG_FOG | FLAG_PBR);
+            gfxMaterial(0.3f, 0.32f, 1.0f);
+            gfxTint(paintC.r / 255.0f * 1.4f, paintC.g / 255.0f * 1.4f, paintC.b / 255.0f * 1.4f);
+            m.paint.draw();
         }
+        gfxMode(0, FLAG_LIT | FLAG_FOG | FLAG_PBR);
+        gfxMaterial(0.0f, 0.55f, 0.15f);
+        m.body.draw();
+        if (m.hasWheels)
+            for (int i = 0; i < 4; i++) {
+                gfxModel(wheelM(i));
+                gfxMaterial(0.0f, 0.7f, 0.0f);
+                m.wheel[i].draw();
+            }
+    }
     // Leuchten
     dynGlow.clear();
     float H = m.hi.y - m.lo.y, lw = hw * 0.62f;
@@ -725,7 +1477,7 @@ static void drawObjCar(const CarVisual& v, const Mat4& vp, ObjCar& m) {
             switch (lt.kind) {
             case 1: c = v.brake ? Color{255, 36, 24, 255} : (v.lights ? Color{176, 16, 14, 255} : Color{112, 14, 14, 255}); break;
             case 2: c = (lt.x < 0 ? v.blinkL : v.blinkR) ? Color{255, 176, 24, 255} : Color{150, 100, 24, 255}; break;
-            case 3: c = rear ? (v.reverse ? Color{255, 255, 255, 255} : Color{176, 176, 180, 255}) : (v.lights ? Color{255, 252, 235, 255} : Color{205, 208, 214, 255}); break;
+            case 3: c = rear ? (v.reverse ? Color{255, 255, 255, 255} : Color{118, 120, 126, 255}) : (v.lights ? Color{255, 252, 235, 255} : Color{176, 180, 188, 255}); break;
             default: c = v.lights ? Color{255, 250, 225, 255} : Color{208, 216, 224, 255}; break;
             }
             for (int q = 0; q < 3; q++) dynGlow.vert(lt.p[q], lt.n, 0, 0, c);
@@ -757,18 +1509,34 @@ static void drawObjCar(const CarVisual& v, const Mat4& vp, ObjCar& m) {
     }
     gfxModel(v.M);
     gfxMode(0, FLAG_FOG);
+    gfxBias(3e-5f);   // Leuchtflaechen liegen oft in/hinter Gehaeuse und Abdeckung: leicht zur Kamera ziehen, sonst verdeckt
     dynGlow.draw();
-    drawOccupants(v);
-    if (m.glass.count > 0) { // Fensterglas durchsichtig ueber den Insassen
+    gfxBias(0);
+    drawOccupants(v, m.occBase, m.occScale);
+    if (!m.spotsInit) {
+        m.spotsInit = true;
+        if (m.hasLamps) m.spots = spotsOf(m.lamps, 0.14f);
+        else
+            for (const auto& pd : m.pads) {   // Ersatzleuchten: 0 Scheinwerfer, 1/3 Blinker, 2 Bremslicht, sonst Rueckfahrlicht
+                int k = pd.kind == 0 ? 4 : (pd.kind == 1 || pd.kind == 3 ? 2 : (pd.kind == 2 ? 1 : 3));
+                m.spots.push_back({pd.c, {0, 0, pd.rear ? 1.0f : -1.0f}, std::sqrt(pd.h.x * pd.h.y * 4.0f), k, pd.rear, pd.side});
+            }
+    }
+    bool glassParts = false;
+    for (const auto& tp : m.parts) glassParts = glassParts || tp.cls == 2;
+    if (m.glass.count > 0 || glassParts) { // Fensterglas durchsichtig ueber den Insassen
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);
         gfxModel(v.M);
-        gfxMode(0, FLAG_LIT | FLAG_FOG | FLAG_GLOSS);
-        m.glass.draw();
+        gfxMode(0, FLAG_LIT | FLAG_FOG | FLAG_PBR);
+        gfxMaterial(0.0f, 0.03f, 1.0f);
+        if (m.glass.count > 0) m.glass.draw();
+        for (const auto& tp : m.parts) if (tp.cls == 2) drawPart(tp, FLAG_LIT | FLAG_FOG);
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
     }
+    drawLampGlow(v, vp, v.M, m.spots);
     gfxModel(I4);
 }
 
@@ -864,7 +1632,7 @@ static void bikeDraw(const CarVisual& v, const Mat4& vp, bool cockpit) {
     Mat4 B = mul(v.M, mul(lean, S));
     // Schatten (schmal, nicht geneigt)
     shadow.clear();
-    shadow.quad({-0.30f, -0.525f, -0.95f}, {0.30f, -0.525f, -0.95f}, {0.30f, -0.525f, 1.05f}, {-0.30f, -0.525f, 1.05f}, {0, 1, 0}, Color{0, 0, 0, 70});
+    softShadow(shadow, -0.25f, 0.25f, -0.85f, 0.95f, -0.525f, 95);
     gfxModel(v.M);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -909,12 +1677,77 @@ static void bikeDraw(const CarVisual& v, const Mat4& vp, bool cockpit) {
     dynGlow.draw();
     gfxModel(I4);
 }
+// glTF-Zweirad: gleiche Bewegungen wie das selbst gebaute (Schraeglage, Federung, Lenkung, Raddrehung)
+static void glbBikeDraw(const CarVisual& v, const Mat4& vp, bool cockpit, GlbBike& b) {
+    gfxMVP(vp);
+    gfxBias(0);
+    Color paint = v.tinted ? v.paint : b.ref;
+    Mat4 lean = mul(translate({0, -0.525f, 0}), mul(rZ(v.lean), translate({0, 0.525f, 0})));
+    Mat4 B = mul(v.M, lean);
+    float hw = std::max(0.22f, std::max(std::fabs(b.lo.x), std::fabs(b.hi.x)) * 0.8f);
+    shadow.clear();
+    softShadow(shadow, -hw * 0.9f, hw * 0.9f, b.lo.z + 0.2f, b.hi.z - 0.2f, -0.525f, 105);
+    gfxModel(v.M);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    gfxMode(0, 0);
+    gfxBias(2e-5f); shadow.draw(); gfxBias(0);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+
+    float dyF = (v.comp[0] + v.comp[1]) * 0.5f - 0.127f, dyR = (v.comp[2] + v.comp[3]) * 0.5f - 0.127f;
+    Mat4 Fm = mul(B, mul(translate({0, dyF, b.pivotZ}), mul(rY(-v.steer), translate({0, 0, -b.pivotZ}))));
+    Mat4 WF = mul(Fm, mul(translate(b.wF), mul(rX(-v.wheelRot[0]), translate(Vec3{-b.wF.x, -b.wF.y, -b.wF.z}))));
+    Mat4 WR = mul(B, mul(translate(b.wR + Vec3{0, dyR, 0}), mul(rX(-v.wheelRot[2]), translate(Vec3{-b.wR.x, -b.wR.y, -b.wR.z}))));
+    auto partM = [&](int role) { return role == 1 ? Fm : (role == 2 ? WF : (role == 3 ? WR : mul(B, translate({0, (dyF + dyR) * 0.5f, 0})))); };
+    for (int pass = 0; pass < 2; pass++) {   // erst undurchsichtig, dann Glas (Windschild, Scheinwerferglas)
+        if (pass == 1) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glDepthMask(GL_FALSE); }
+        for (const auto& pt : b.parts) {
+            if (pt.glass != (pass == 1)) continue;
+            gfxModel(partM(pt.role));
+            gfxMode(0, FLAG_LIT | FLAG_FOG | FLAG_PBR | (pt.tex ? FLAG_TEX : 0) | (pt.atest ? FLAG_ATEST : 0));
+            gfxMaterial(pt.mat[0], pt.mat[1], pt.mat[2], 1.0f);
+            if (pt.paint) gfxTint(paint.r / 255.0f, paint.g / 255.0f, paint.b / 255.0f);
+            if (pt.tex) gfxBindTexture(pt.tex);
+            pt.mesh.draw();
+        }
+        if (pass == 1) { glDepthMask(GL_TRUE); glDisable(GL_BLEND); }
+    }
+    if (b.rider && !cockpit) { gfxModel(B); gfxMode(0, FLAG_LIT | FLAG_FOG); mBikeRider.draw(); }
+    // Leuchten: eigene Leuchtflaechen des Modells, sonst kleine Leuchten vorn an der Lenkung und hinten am Heck
+    auto lampColor = [&](const LampTri& lt) {
+        switch (lt.kind) {
+        case 1: return v.brake ? Color{255, 36, 24, 255} : (v.lights ? Color{176, 16, 14, 255} : Color{112, 14, 14, 255});
+        case 2: return (lt.x < 0 ? v.blinkL : v.blinkR) ? Color{255, 176, 24, 255} : Color{150, 100, 24, 255};
+        default: return v.lights ? Color{255, 252, 230, 255} : Color{214, 220, 226, 255};
+        }
+    };
+    for (int g = 0; g < 2; g++) {
+        dynGlow.clear();
+        for (const LampTri& lt : b.lamps[g]) { Color c = lampColor(lt); for (int q = 0; q < 3; q++) dynGlow.vert(lt.p[q], lt.n, 0, 0, c); }
+        if (b.lamps[0].empty() && b.lamps[1].empty()) {
+            Vec3 fl = b.forkHi.z > b.forkLo.z ? b.forkLo : b.lo, fh = b.forkHi.z > b.forkLo.z ? b.forkHi : b.hi;
+            if (g == 1) dynGlow.box(I4, {0, fl.y + (fh.y - fl.y) * 0.62f, fl.z - 0.01f}, {0.055f, 0.045f, 0.01f}, v.lights ? Color{255, 252, 230, 255} : Color{214, 220, 226, 255});
+            else dynGlow.box(I4, {0, b.lo.y + (b.hi.y - b.lo.y) * 0.55f, b.hi.z + 0.01f}, {0.04f, 0.022f, 0.01f}, v.brake ? Color{255, 36, 24, 255} : (v.lights ? Color{176, 16, 14, 255} : Color{112, 14, 14, 255}));
+        }
+        gfxModel(g == 1 ? Fm : B);
+        gfxMode(0, FLAG_FOG);
+        gfxBias(3e-5f);
+        dynGlow.draw();
+        gfxBias(0);
+    }
+    for (int g = 0; g < 2; g++) drawLampGlow(v, vp, g == 1 ? Fm : B, b.spots[g]);
+    gfxModel(I4);
+}
+
 void carModelInit() {
     buildBody();
     buildWheel();
     buildInterior();
     buildBike();
     scanCars();
+    scanBikes();
 }
 
 static void textC(Batch& b, float cx, float y, float px, Color c, const std::string& s) { font.draw(b, cx - font.width(s, px) * 0.5f, y, px, c, s); }
@@ -988,7 +1821,11 @@ static void buildDash(const CarVisual& v, const DashState& d) {
 }
 
 void carDraw(const CarVisual& vIn, const Mat4& vp, bool cockpit, const DashState* dash) {
-    if (vIn.kind > 0) { bikeDraw(vIn, vp, cockpit); return; }
+    if (vIn.kind > 0) {
+        if (GlbBike* gb = bikeFor(vIn.kind)) glbBikeDraw(vIn, vp, cockpit, *gb);
+        else bikeDraw(vIn, vp, cockpit);
+        return;
+    }
     int mi = vIn.model == MODEL_SELECTED ? carModelSel : vIn.model;
     ObjCar* oc = mi >= 0 ? objCarAt(mi) : nullptr;
     if (oc && !cockpit) { drawObjCar(vIn, vp, *oc); return; }
@@ -998,7 +1835,7 @@ void carDraw(const CarVisual& vIn, const Mat4& vp, bool cockpit, const DashState
     gfxBias(0);
     // Schatten unter dem Auto
     shadow.clear();
-    shadow.quad({-0.98f, -0.525f, -2.05f}, {0.98f, -0.525f, -2.05f}, {0.98f, -0.525f, 2.32f}, {-0.98f, -0.525f, 2.32f}, {0, 1, 0}, Color{0, 0, 0, 95});
+    softShadow(shadow, -0.85f, 0.85f, -1.85f, 2.1f, -0.525f, 115);
     gfxModel(v.M);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);

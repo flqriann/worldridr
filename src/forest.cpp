@@ -469,6 +469,18 @@ void update(Vec3 cam) {
     if (!anyOk) return;
     static int geoGen = -1;
     if (geoGen != world.geo().gen) { geoGen = world.geo().gen; cells.clear(); } // Ortswechsel: neuer lokaler Ursprung
+    static int swapVer = -1;   // Bereiche mit neuen Hoehen: dortige Waldzellen neu setzen (passiert nur ausser Sicht)
+    if (swapVer < 0) swapVer = world.swapVersion();
+    if (swapVer != world.swapVersion()) {
+        world.forSwappedSince(swapVer, [&](float x0, float z0, float x1, float z1) {
+            for (auto it = cells.begin(); it != cells.end();) {
+                int cx = (int)(it->first >> 32), cz = (int)(uint32_t)(it->first & 0xFFFFFFFF);
+                float ax = cx * CELL, az = cz * CELL;
+                if (ax + CELL > x0 && ax < x1 && az + CELL > z0 && az < z1) it = cells.erase(it); else ++it;
+            }
+        });
+        swapVer = world.swapVersion();
+    }
     static int landVer = -1;
     if (landVer != world.landVersion()) { landVer = world.landVersion(); cells.clear(); } // neue Landnutzung: Wald nur auf OSM-Waldflaechen
     // fehlende Zellen im Umkreis erzeugen (wenige pro Bild), weit entfernte verwerfen

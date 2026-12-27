@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
+#include <array>
 
 using json = nlohmann::json;
 static const double DPI = 3.14159265358979323846;
@@ -44,11 +46,55 @@ struct Pool {
     void clear() { std::lock_guard<std::mutex> lk(m); q.clear(); }
 };
 
-// ---------- Hoehenmodell: Terrarium-Kacheln Zoom 12, als Dreiecksnetz interpoliert ----------
+// ---------- Hoehenmodell: Terrarium-Kacheln Zoom 12 (ueberall) und Zoom 14 (nahe am Auto, nur an Haengen) ----------
+// Zoom 12 ist in Oesterreich nur ca. ein Messpunkt alle 26 m; Zoom 14 enthaelt dort das amtliche 10-m-DGM (ca. 6,5 m je Pixel).
+// Gitter: ein Eckpunkt je Zoom-14-Pixel (z22-Koordinaten = Mercator * 2^22, ca. 6 m), Dreiecke wie das Gelaendenetz.
+// Eckhoehe = Zoom 12 (bikubisch) + w * (Zoom 14 - Zoom 12). w = 1 in aktiven z14-Kacheln und faellt am Rand zu nicht aktiven
+// Nachbarn ueber FADE Pixel weich auf 0 (keine Hoehenspruenge an Kachelgrenzen).
+// Aktiviert wird eine z14-Kachel nur im Hauptthread (World::update) und nie unter dem Auto. Bauauftraege (Chunk, Gelaendekachel)
+// arbeiten auf einem festen Stand (ElevSnap), damit Strassenprofil und Gelaendenetz eines Chunks aus denselben Daten stammen.
 struct ElevTile { std::vector<float> h; };
+typedef std::unordered_set<uint32_t> ActSet;
+struct ElevSnap { std::shared_ptr<const ActSet> act; int ver = 0; };
+static const int FADE = 40;                     // z14-Pixel (ca. 260 m) Ueberblendung zum groben Modell
+static thread_local const ElevSnap* tlPinned = nullptr;
+static uint32_t k14(int tx, int ty) { return ((uint32_t)tx << 16) | (uint32_t)(ty & 0xFFFF); }
 struct Elev {
-    std::unordered_map<uint32_t, std::shared_ptr<ElevTile>> m;
+    std::unordered_map<uint32_t, std::shared_ptr<ElevTile>> m;      // Zoom 12
     std::mutex mx, loadMx;
+    std::unordered_map<uint32_t, std::shared_ptr<ElevTile>> m14;    // Zoom 14 (geladen)
+    std::mutex mx14;
+    std::mutex am;
+    std::shared_ptr<const ActSet> act = std::make_shared<ActSet>(); // aktive z14-Kacheln (unveraenderlich, wird beim Aktivieren ersetzt)
+    std::atomic<int> actVer{0};
+    ElevSnap snap() { std::lock_guard<std::mutex> lk(am); return {act, actVer.load()}; }
+    void activate(uint32_t key) {
+        std::lock_guard<std::mutex> lk(am);
+        auto n = std::make_shared<ActSet>(*act);
+        n->insert(key);
+        act = n;
+        actVer++;
+    }
+    bool isActive(uint32_t key) { std::lock_guard<std::mutex> lk(am); return act->count(key) > 0; }
+    // aktueller Stand: im Bauauftrag der festgehaltene (ElevPin), sonst der neueste (je Thread zwischengespeichert)
+    const ElevSnap& cur() {
+        if (tlPinned) return *tlPinned;
+        thread_local ElevSnap tl;
+        thread_local const Elev* te = nullptr;
+        if (te != this || !tl.act || tl.ver != actVer.load()) { tl = snap(); te = this; }
+        return tl;
+    }
+    static bool decode(const std::vector<uint8_t>& data, ElevTile& t) {
+        int w, h, c;
+        uint8_t* px = stbi_load_from_memory(data.data(), (int)data.size(), &w, &h, &c, 3);
+        bool ok = false;
+        if (px && w == 256 && h == 256) {
+            for (int i = 0; i < 65536; i++) t.h[i] = px[i * 3] * 256.0f + px[i * 3 + 1] + px[i * 3 + 2] / 256.0f - 32768.0f;
+            ok = true;
+        }
+        if (px) stbi_image_free(px);
+        return ok;
+    }
     std::shared_ptr<ElevTile> get(int tx, int ty, bool block) {
         uint32_t key = ((uint32_t)tx << 16) | (uint32_t)ty;
         {
@@ -70,20 +116,37 @@ struct Elev {
         snprintf(cache, sizeof cache, "cache/elev/12_%d_%d.png", tx, ty);
         std::vector<uint8_t> data;
         bool ok = false;
-        for (int attempt = 0; attempt < 3 && !ok; attempt++) {
-            if (!cachedGet(url, cache, data)) continue;
-            int w, h, c;
-            uint8_t* px = stbi_load_from_memory(data.data(), (int)data.size(), &w, &h, &c, 3);
-            if (px && w == 256 && h == 256) {
-                for (int i = 0; i < 65536; i++) t->h[i] = px[i * 3] * 256.0f + px[i * 3 + 1] + px[i * 3 + 2] / 256.0f - 32768.0f;
-                ok = true;
-            }
-            if (px) stbi_image_free(px);
-        }
+        for (int attempt = 0; attempt < 3 && !ok; attempt++) if (cachedGet(url, cache, data)) ok = decode(data, *t);
         if (!ok) logMsg("Hoehendaten %d/%d nicht ladbar - verwende flaches Gelaende", tx, ty);
-        mapformat::applyTerrain(tx, ty, t->h.data()); // Gelaende aus der Karte (World Studio) hat Vorrang
+        mapformat::applyTerrain(12, tx, ty, t->h.data()); // Gelaende aus der Karte (World Studio) hat Vorrang
         std::lock_guard<std::mutex> lk(mx);
         m[key] = t;
+        return t;
+    }
+    // Zoom-14-Kachel laden (Hintergrund); false = nicht ladbar
+    bool load14(int tx, int ty) {
+        auto t = std::make_shared<ElevTile>();
+        t->h.assign(65536, 0.0f);
+        char url[256], cache[128];
+        snprintf(url, sizeof url, "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/14/%d/%d.png", tx, ty);
+        snprintf(cache, sizeof cache, "cache/elev/14_%d_%d.png", tx, ty);
+        std::vector<uint8_t> data;
+        bool ok = false;
+        for (int attempt = 0; attempt < 3 && !ok; attempt++) if (cachedGet(url, cache, data)) ok = decode(data, *t);
+        if (!ok) { logMsg("Feine Hoehendaten (Zoom 14) %d/%d nicht ladbar", tx, ty); return false; }
+        mapformat::applyTerrain(14, tx, ty, t->h.data());
+        std::lock_guard<std::mutex> lk(mx14);
+        m14[k14(tx, ty)] = t;
+        return true;
+    }
+    bool loaded14(uint32_t key) { std::lock_guard<std::mutex> lk(mx14); return m14.count(key) > 0; }
+    std::shared_ptr<ElevTile> tile14(uint32_t key) {
+        struct Last { const Elev* e = nullptr; uint32_t k = 0xFFFFFFFFu; std::shared_ptr<ElevTile> t; };
+        static thread_local Last last;
+        if (last.e == this && last.k == key && last.t) return last.t;
+        std::shared_ptr<ElevTile> t;
+        { std::lock_guard<std::mutex> lk(mx14); auto it = m14.find(key); if (it != m14.end()) t = it->second; }
+        if (t) { last.e = this; last.k = key; last.t = t; }
         return t;
     }
     bool px(int ix, int iy, float& h, bool block) {
@@ -100,7 +163,7 @@ struct Elev {
         h = last.t->h[(iy & 255) * 256 + (ix & 255)];
         return true;
     }
-    // Glatte (bikubische Catmull-Rom) Hoehe an beliebiger Position in Hoehenpixeln (Zoom-20-Koordinaten)
+    // Glatte (bikubische Catmull-Rom) Hoehe des Zoom-12-Modells an beliebiger Position in Zoom-12-Pixeln
     bool sample(double gx, double gy, float& h, bool block) {
         int ix = (int)std::floor(gx), iy = (int)std::floor(gy);
         float fx = (float)(gx - ix), fy = (float)(gy - iy);
@@ -127,30 +190,86 @@ struct Elev {
         h = s;
         return true;
     }
-    // Hoehenmodell als glatte Flaeche, auf einem Gitter mit 1/4 Hoehenpixel (ca. 6 m) als Dreiecksnetz dargestellt.
-    // Das Gelaendenetz verwendet dasselbe Gitter, damit Auto und Strassen exakt auf der Oberflaeche liegen.
-    bool height(double mxx, double myy, float& h, bool block) {
-        double gx = mxx * 1048576.0 * 4.0, gy = myy * 1048576.0 * 4.0;
+    // Gewicht des feinen Modells am Gitterpunkt (i, j): 1 im Inneren einer aktiven Kachel, weich auf 0 zu nicht aktiven Nachbarn
+    static float weight(int i, int j, const ActSet& A) {
+        int tx = i >> 8, ty = j >> 8;
+        if (!A.count(k14(tx, ty))) return 0.0f;
+        int lx = i & 255, ly = j & 255;
+        auto on = [&](int dx, int dy) { return A.count(k14(tx + dx, ty + dy)) > 0; };
+        auto ramp = [](int d) { float t = clampv(d / (float)FADE, 0.0f, 1.0f); return t * t * (3 - 2 * t); };
+        float w = 1.0f;
+        if (!on(-1, 0)) w *= ramp(lx);
+        if (!on(1, 0)) w *= ramp(255 - lx);
+        if (!on(0, -1)) w *= ramp(ly);
+        if (!on(0, 1)) w *= ramp(255 - ly);
+        if (!on(-1, -1)) w *= ramp(std::max(lx, ly));
+        if (!on(1, -1)) w *= ramp(std::max(255 - lx, ly));
+        if (!on(-1, 1)) w *= ramp(std::max(lx, 255 - ly));
+        if (!on(1, 1)) w *= ramp(std::max(255 - lx, 255 - ly));
+        return w;
+    }
+    // Hoehe am Gitterpunkt (i, j) in z22-Koordinaten. Pixelwerte gelten fuer die Pixelmitte: Zoom-12-Pixel k liegt bei 4k+2,
+    // Zoom-14-Pixel k bei k+0,5 (frueher lag das Gelaende dadurch um einen halben Zoom-12-Pixel = ca. 13 m versetzt).
+    bool vertex(int i, int j, float& h, bool block, const ElevSnap& s) {
+        float h12;
+        if (!sample((i - 2) * 0.25, (j - 2) * 0.25, h12, block)) return false;
+        h = h12;
+        if (!s.act || s.act->empty()) return true;
+        float wt = weight(i, j, *s.act);
+        if (wt <= 0.0f) return true;
+        auto own = tile14(k14(i >> 8, j >> 8));
+        if (!own) return true;
+        auto P = [&](int a, int b) {
+            if ((a >> 8) == (i >> 8) && (b >> 8) == (j >> 8)) return own->h[(b & 255) * 256 + (a & 255)];
+            auto t = tile14(k14(a >> 8, b >> 8));
+            if (t) return t->h[(b & 255) * 256 + (a & 255)];
+            return own->h[clampv(b - ((j >> 8) << 8), 0, 255) * 256 + clampv(a - ((i >> 8) << 8), 0, 255)];
+        };
+        float h14 = 0.25f * (P(i - 1, j - 1) + P(i, j - 1) + P(i - 1, j) + P(i, j));
+        h = h12 + wt * (h14 - h12);
+        return true;
+    }
+    // Hoehenmodell als Dreiecksnetz auf dem z22-Gitter (wie das Gelaendenetz)
+    bool height(double mxx, double myy, float& h, bool block, const ElevSnap* sp = nullptr) {
+        const ElevSnap& s = sp ? *sp : cur();
+        double gx = mxx * 4194304.0, gy = myy * 4194304.0;
         double ix = std::floor(gx), iy = std::floor(gy);
         float fx = (float)(gx - ix), fy = (float)(gy - iy);
         float h00, h10, h01, h11;
-        if (!sample(ix * 0.25, iy * 0.25, h00, block) || !sample((ix + 1) * 0.25, iy * 0.25, h10, block) || !sample(ix * 0.25, (iy + 1) * 0.25, h01, block) ||
-            !sample((ix + 1) * 0.25, (iy + 1) * 0.25, h11, block))
-            return false;
+        int i = (int)ix, j = (int)iy;
+        if (!vertex(i, j, h00, block, s) || !vertex(i + 1, j, h10, block, s) || !vertex(i, j + 1, h01, block, s) || !vertex(i + 1, j + 1, h11, block, s)) return false;
         if (fx + fy <= 1.0f) h = h00 + fx * (h10 - h00) + fy * (h01 - h00);
         else h = h11 + (1 - fx) * (h01 - h11) + (1 - fy) * (h10 - h11);
         return true;
     }
+    // Ist das Gelaende der z14-Kachel flach (nach dem Zoom-12-Modell)? -1 = noch keine Daten
+    int flat14(int tx, int ty) {
+        int x0 = tx * 64 - 2, y0 = ty * 64 - 2;
+        float maxD = 0;
+        for (int y = y0; y < y0 + 68; y++)
+            for (int x = x0; x < x0 + 68; x++) {
+                float a, b, c;
+                if (!px(x, y, a, false) || !px(x + 1, y, b, false) || !px(x, y + 1, c, false)) return -1;
+                maxD = std::max(maxD, std::max(std::fabs(b - a), std::fabs(c - a)));
+            }
+        return maxD < 1.5f ? 1 : 0;   // < 1,5 m zwischen Nachbarpixeln (26 m): kein Hang, Ufer, Damm oder Einschnitt
+    }
+};
+struct ElevPin { // Bauauftrag: festen Stand des Hoehenmodells fuer diesen Thread halten
+    ElevSnap s;
+    explicit ElevPin(Elev& e) : s(e.snap()) { tlPinned = &s; }
+    explicit ElevPin(const ElevSnap& fixed) : s(fixed) { tlPinned = &s; }
+    ~ElevPin() { tlPinned = nullptr; }
 };
 
-struct Tile { int z, x, y; Mesh mesh; GLuint tex = 0; double touched = 0; Vec3 lo, hi; std::vector<uint8_t> forest; int fw = 0, fh = 0; };
+struct Tile { int z, x, y; int elevVer = 0; Mesh mesh; GLuint tex = 0; double touched = 0; Vec3 lo, hi; std::vector<uint8_t> forest; int fw = 0, fh = 0; };
 struct Cell { Mesh m; Vec3 lo, hi; };               // Teilnetz eines Chunks, einzeln sichtbarkeitsgeprueft
 struct CellRes { std::vector<Vertex> v; Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f}; };
 static const int GC = 6;                              // Zellen pro Achse
-struct TileRes { int gen, z, x, y; bool ok = false; std::vector<Vertex> v; std::vector<uint8_t> rgb; int w = 0, h = 0; std::vector<uint8_t> forest; };
+struct TileRes { int gen, z, x, y, elevVer = 0; bool ok = false; std::vector<Vertex> v; std::vector<uint8_t> rgb; int w = 0, h = 0; std::vector<uint8_t> forest; };
 // Gelaendeanpassung an eine Fahrbahn: Sohle in Fahrbahnbreite + margin auf Hoehe (Fahrbahn - off), dann Boeschung.
 // fill = auch aufschuetten (Gelaende unter der Fahrbahn anheben), sonst nur ausschneiden (Unterfuehrung, Rampe).
-struct CarveSeg { float ax, az, ay, bx, bz, by, hw; float off = 0.35f, margin = 5.0f; bool fill = false; };
+struct CarveSeg { float ax, az, ay, bx, bz, by, hw; float off = 0.35f, margin = 5.0f; bool fill = false, clampOnly = false; };   // clampOnly: nur die harte Regel (kein Dreieck ueber der Fahrbahn)
 typedef std::unordered_map<int64_t, std::vector<uint32_t>> SegGrid;   // 16-m-Raster -> Abschnitte (mit Reichweite eingetragen)
 typedef std::unordered_map<int64_t, std::vector<std::pair<uint32_t, uint32_t>>> PatchGrid;
 static const float GRID = 16.0f;
@@ -161,13 +280,29 @@ template <class F> static void gridCover(float x0, float z0, float x1, float z1,
     for (int gz = c; gz <= e; gz++) for (int gx = a; gx <= b; gx++) f(gkey(gx, gz));
 }
 static float carveReach(const CarveSeg& c) { return c.hw + c.margin + 14.0f; }
-// Hoehe y an (x,z) nach allen Anpassungen: der Abschnitt mit dem staerksten Einfluss entscheidet (naechste Fahrbahn gewinnt)
-static float carveHeight(float x, float z, float y, const CarveSeg* const* cs, size_t n) {
+// Kleinster Abstand zweier Strecken (2D)
+static float segSegDist(float ax, float az, float bx, float bz, float cx, float cz, float dx, float dz) {
+    auto ptSeg = [](float px, float pz, float ax, float az, float bx, float bz) {
+        float vx = bx - ax, vz = bz - az, l2 = vx * vx + vz * vz;
+        float t = l2 > 1e-9f ? clampv(((px - ax) * vx + (pz - az) * vz) / l2, 0.0f, 1.0f) : 0.0f;
+        return std::hypot(px - (ax + vx * t), pz - (az + vz * t));
+    };
+    auto orient = [](float ax, float az, float bx, float bz, float px, float pz) { return (bx - ax) * (pz - az) - (bz - az) * (px - ax); };
+    float o1 = orient(ax, az, bx, bz, cx, cz), o2 = orient(ax, az, bx, bz, dx, dz), o3 = orient(cx, cz, dx, dz, ax, az), o4 = orient(cx, cz, dx, dz, bx, bz);
+    if (((o1 > 0) != (o2 > 0)) && ((o3 > 0) != (o4 > 0))) return 0.0f;   // schneiden sich
+    return std::min(std::min(ptSeg(ax, az, cx, cz, dx, dz), ptSeg(bx, bz, cx, cz, dx, dz)), std::min(ptSeg(cx, cz, ax, az, bx, bz), ptSeg(dx, dz, ax, az, bx, bz)));
+}
+// Hoehe y an (x,z) nach allen Anpassungen: der Abschnitt mit dem staerksten Einfluss entscheidet (naechste Fahrbahn gewinnt).
+// gx/gz > 0: (x,z) ist ein Eckpunkt des Gelaendenetzes mit dieser Maschenweite. Dann gilt zusaetzlich eine harte Regel:
+// beruehrt eines der sechs Dreiecke um den Eckpunkt das Fahrbahnband (inkl. Gehsteig), liegt der Eckpunkt nicht hoeher als die
+// Fahrbahn an seiner Stelle. Da die Fahrbahn je Abschnitt eben ist, liegt dann jedes Dreieck unter dem Band - auch an schmalen
+// Strassen am Hang, wo der bergseitige Eckpunkt ausserhalb der Anpassungszone lag und das Dreieck ueber die Fahrbahn ragte.
+static float carveHeight(float x, float z, float y, const CarveSeg* const* cs, size_t n, float gx = 0, float gz = 0) {
     // 1) Anpassen an normale Strassen: der Abschnitt mit dem staerksten Einfluss entscheidet (naechste Fahrbahn gewinnt)
     float best = 0, bestY = y;
     for (size_t i = 0; i < n; i++) {
         const CarveSeg& c = *cs[i];
-        if (!c.fill) continue;
+        if (!c.fill || c.clampOnly) continue;
         float vx = c.bx - c.ax, vz = c.bz - c.az, l2 = vx * vx + vz * vz;
         float t = l2 > 1e-6f ? clampv(((x - c.ax) * vx + (z - c.az) * vz) / l2, 0.0f, 1.0f) : 0.0f;
         float dist = std::hypot(x - (c.ax + vx * t), z - (c.az + vz * t));
@@ -183,7 +318,7 @@ static float carveHeight(float x, float z, float y, const CarveSeg* const* cs, s
     float out = bestY;
     for (size_t i = 0; i < n; i++) {
         const CarveSeg& c = *cs[i];
-        if (c.fill) continue;
+        if (c.fill || c.clampOnly) continue;
         float vx = c.bx - c.ax, vz = c.bz - c.az, l2 = vx * vx + vz * vz;
         float t = l2 > 1e-6f ? clampv(((x - c.ax) * vx + (z - c.az) * vz) / l2, 0.0f, 1.0f) : 0.0f;
         float dist = std::hypot(x - (c.ax + vx * t), z - (c.az + vz * t));
@@ -193,14 +328,38 @@ static float carveHeight(float x, float z, float y, const CarveSeg* const* cs, s
         if (dist < full) out = std::min(out, floorY);
         else if (dist < full + sl) out = std::min(out, floorY + (bestY - floorY) * (dist - full) / sl);
     }
+    // 3) harte Regel: kein Dreieck ueber der Fahrbahn (Reihenfolge der Sechseck-Ecken wie die Netzdiagonale (i+1,j)-(i,j+1))
+    if (gx > 0 && gz > 0) {
+        static const int hex[6][2] = {{1, 0}, {0, 1}, {-1, 1}, {-1, 0}, {0, -1}, {1, -1}};
+        float reach = 1.5f * std::max(gx, gz);
+        for (size_t i = 0; i < n; i++) {
+            const CarveSeg& c = *cs[i];
+            float band = c.hw + 0.2f;
+            float vx = c.bx - c.ax, vz = c.bz - c.az, l2 = vx * vx + vz * vz;
+            float t = l2 > 1e-6f ? clampv(((x - c.ax) * vx + (z - c.az) * vz) / l2, 0.0f, 1.0f) : 0.0f;
+            float dist = std::hypot(x - (c.ax + vx * t), z - (c.az + vz * t));
+            if (dist > band + reach) continue;
+            float roadY = c.ay + (c.by - c.ay) * t - c.off - 0.03f;
+            if (out <= roadY) continue;
+            bool touch = dist < band;
+            for (int k = 0; k < 6 && !touch; k++) {
+                int k2 = (k + 1) % 6;
+                float px0 = x + hex[k][0] * gx, pz0 = z + hex[k][1] * gz, px1 = x + hex[k2][0] * gx, pz1 = z + hex[k2][1] * gz;
+                if (segSegDist(c.ax, c.az, c.bx, c.bz, px0, pz0, px1, pz1) < band) touch = true;
+            }
+            if (touch) out = roadY;
+        }
+    }
     return out;
 }
 struct RoadPatch {
     std::vector<float> px, pz, py;
-    float hw = 3;
+    std::vector<float> pc, ph;   // je Stuetzpunkt: Versatz der Fahrbahnmitte (+ = rechts der Linie) und Halbbreite inkl. Gehsteig
+    float hw = 3;                // groesste Reichweite von der Linie (|pc| + ph), fuer das Raster
     float x0 = 1e9f, z0 = 1e9f, x1 = -1e9f, z1 = -1e9f;
 };
 struct Chunk {
+    ElevSnap es;                      // Stand des Hoehenmodells, aus dem dieser Chunk gebaut wurde (Physik nutzt denselben)
     std::vector<Vec3> lamps;          // Leuchtenkoepfe (Licht bei Nacht)
     PatchGrid pgrid;                  // Raster ueber die Abschnitte der Fahrflaechen (schnelle Hoehenabfrage)
     SegGrid cgrid;                    // Raster ueber die Gelaendeanpassungen
@@ -220,6 +379,7 @@ struct Chunk {
     bool ok = false;
 };
 struct ChunkRes {
+    ElevSnap es;
     std::vector<Vec3> lamps;
     PatchGrid pgrid;
     SegGrid cgrid;
@@ -249,6 +409,22 @@ struct World::Impl {
     std::vector<TileRes> tileRes;
     std::vector<ChunkRes> chunkRes;
     std::mutex carveM;
+    // Feine Hoehen (Zoom 14): Flachheit je Kachel (-1 unbekannt, 0 Hang, 1 flach), Ladeauftraege, geaenderte Bereiche, zurueckgehaltene Neubauten
+    std::unordered_map<uint32_t, int> flat14;
+    std::unordered_map<uint32_t, int> req14;          // 1 = laeuft, 2 = fertig/fehlgeschlagen
+    std::mutex req14M;
+    struct Dirty { double mx0, my0, mx1, my1; int ver; };
+    std::vector<Dirty> dirty;                         // durch Aktivierung veraenderte Bereiche (Mercator)
+    std::unordered_map<uint64_t, bool> chunkRebuild;  // Neubau laeuft
+    std::vector<ChunkRes> heldChunks;                 // fertige Neubauten, die erst ausser Sicht getauscht werden
+    std::vector<TileRes> heldTiles;
+    std::unordered_map<uint64_t, double> chunkWait;   // Erstaufbau wartet auf feine Hoehen (seit)
+    std::vector<std::array<float, 4>> swapped;        // ausgetauschte Bereiche (lokal), fuer Wald usw.
+    int swapVer = 0;
+    bool nearOK = true;                               // vor dem Losfahren duerfen auch nahe Bereiche wechseln
+    Vec3 carP{};
+    bool haveView = false;
+    Mat4 view{};
     std::mutex landM;
     std::unordered_map<uint64_t, std::shared_ptr<LandGrid>> land;   // Landnutzung je Zoom-14-Kachel (bleibt ueber Ortswechsel)
     std::vector<std::pair<int, int>> landArrived;                    // neu geladen: Gelaendekacheln neu einfaerben, Wald neu setzen
@@ -272,9 +448,20 @@ struct World::Impl {
 static uint64_t tkey(int z, int x, int y) { return ((uint64_t)z << 56) | ((uint64_t)(uint32_t)x << 28) | (uint64_t)(uint32_t)y; }
 
 // ---------- Gelaendekachel ----------
-static void buildTile(World::Impl* d, GeoRef g, int z, int x, int y) {
+// snaps: Hoehenstaende der OSM-Chunks (z14), die diese Kachel beruehrt. Jeder Eckpunkt verwendet den Stand des Chunks, dem er gehoert
+// (wie World::height), damit Gelaendenetz und Physik auch dann gleich sind, wenn benachbarte Chunks verschiedene Staende haben.
+typedef std::vector<std::pair<uint32_t, ElevSnap>> SnapList;
+static void buildTile(World::Impl* d, GeoRef g, int z, int x, int y, SnapList snaps) {
+    const ElevSnap* own = nullptr;
+    if (z >= 14) { uint32_t k = k14(x >> (z - 14), y >> (z - 14)); for (auto& sp : snaps) if (sp.first == k) own = &sp.second; }
+    ElevPin pin(own ? *own : d->elev.snap());
+    auto snapFor = [&](int vi, int vj) -> const ElevSnap& {
+        uint32_t k = k14(vi >> 8, vj >> 8);
+        for (auto& sp : snaps) if (sp.first == k) return sp.second;
+        return pin.s;
+    };
     TileRes r;
-    r.gen = g.gen; r.z = z; r.x = x; r.y = y;
+    r.gen = g.gen; r.z = z; r.x = x; r.y = y; r.elevVer = pin.s.ver;
     char url[512], cache[160] = "";
     if (!d->googleSession.empty())
         snprintf(url, sizeof url, "https://tile.googleapis.com/v1/2dtiles/%d/%d/%d?session=%s&key=%s", z, x, y, d->googleSession.c_str(), d->googleKey.c_str());
@@ -326,7 +513,8 @@ static void buildTile(World::Impl* d, GeoRef g, int z, int x, int y) {
                 for (int i = 0; i < n; i++) {
                     double ix = (double)x * span + i * stride, iy = (double)y * span + j * stride;
                     float hh = 0;
-                    d->elev.sample(ix, iy, hh, true);
+                    int vi = (int)std::llround(ix * 4.0), vj = (int)std::llround(iy * 4.0);
+                    d->elev.vertex(vi, vj, hh, true, snapFor(vi, vj));   // gleiches Gitter und gleicher Datenstand wie World::height
                     p[j * n + i] = {(float)((ix / 1048576.0 - g.mx0) * g.S), hh, (float)((iy / 1048576.0 - g.my0) * g.S)};
                 }
             if (z == d->zoom[2]) { // Einschnitte (Unterfuehrungen): Gelaende entlang abgesenkter Strassen ausschneiden
@@ -338,6 +526,7 @@ static void buildTile(World::Impl* d, GeoRef g, int z, int x, int y) {
                         if (std::max(c.ax, c.bx) > x0 && std::min(c.ax, c.bx) < x1 && std::max(c.az, c.bz) > z0 && std::min(c.az, c.bz) < z1) cs.push_back(c);
                 }
                 if (!cs.empty()) {
+                    float gxs = n > 1 ? p[1].x - p[0].x : 0, gzs = n > 1 ? p[n].z - p[0].z : 0;   // Maschenweite (gleich wie World::height)
                     std::vector<const CarveSeg*> nearC;
                     for (Vec3& q : p) {   // gleiche Rechnung wie World::height (Physik), damit Auto und Gelaende uebereinstimmen
                         nearC.clear();
@@ -346,7 +535,7 @@ static void buildTile(World::Impl* d, GeoRef g, int z, int x, int y) {
                             if (q.x < std::min(c.ax, c.bx) - R || q.x > std::max(c.ax, c.bx) + R || q.z < std::min(c.az, c.bz) - R || q.z > std::max(c.az, c.bz) + R) continue;
                             nearC.push_back(&c);
                         }
-                        if (!nearC.empty()) q.y = carveHeight(q.x, q.z, q.y, nearC.data(), nearC.size());
+                        if (!nearC.empty()) q.y = carveHeight(q.x, q.z, q.y, nearC.data(), nearC.size(), gxs, gzs);
                     }
                 }
             }
@@ -361,6 +550,23 @@ static void buildTile(World::Impl* d, GeoRef g, int z, int x, int y) {
             };
             for (int j = 0; j < cells; j++)
                 for (int i = 0; i < cells; i++) { V(i, j); V(i, j + 1); V(i + 1, j); V(i + 1, j); V(i, j + 1); V(i + 1, j + 1); }
+            {   // Schuerzen: senkrechte Streifen an allen vier Kachelraendern nach unten. Sie verdecken die Spalte zu Nachbarkacheln mit anderer
+                // Aufloesung (feine Kachel neben grober, T-Stoesse) oder anderem Hoehenstand, durch die man sonst den Himmel sah.
+                // Unter dem Gelaende unsichtbar; Normale und Bildkoordinate wie der Randpunkt, damit die Kante gleich aussieht.
+                float depth = z >= d->zoom[2] ? 14.0f : (z >= d->zoom[1] ? 45.0f : 160.0f);
+                auto S = [&](int i, int j, bool low) {
+                    V(i, j);                                  // Randpunkt mit derselben Normale/Bildkoordinate wie das Gitter
+                    if (low) r.v.back().p[1] -= depth;        // untere Kante der Schuerze
+                };
+                auto edge = [&](int i0, int j0, int di, int dj) {
+                    for (int s = 0; s < cells; s++) {
+                        int ia = i0 + di * s, ja = j0 + dj * s, ib = ia + di, jb = ja + dj;
+                        S(ia, ja, false); S(ia, ja, true); S(ib, jb, false);
+                        S(ib, jb, false); S(ia, ja, true); S(ib, jb, true);
+                    }
+                };
+                edge(0, 0, 1, 0); edge(0, cells, 1, 0); edge(0, 0, 0, 1); edge(cells, 0, 0, 1);
+            }
             r.ok = true;
         }
     }
@@ -795,10 +1001,15 @@ static std::vector<P2> clipPoly(const std::vector<P2>& in, float nu, float nv, f
     return out;
 }
 
-static void buildingMesh(std::vector<Vertex>& out, const std::vector<float>& poly, const json& e, int64_t id, float lo, float hi, float area, const Color* sampled) {
+// partOf: 0 = ganzes Gebaeude, 1 = Bauteil (building:part, OSM-3D-Modell), 2 = Bauteil einer Kirche/eines Doms.
+// minH: Unterkante ueber dem Boden (min_height / building:min_level), z. B. Turmhelm oder Ueberbau.
+static void buildingMesh(std::vector<Vertex>& out, const std::vector<float>& poly, const json& e, int64_t id, float lo, float hi, float area, const Color* sampled,
+                         float minH = 0, int partOf = 0) {
     int n = (int)poly.size() / 2;
     float rnd = hash2((int)(id & 0xFFFFFF), 17), rnd2 = hash2((int)(id & 0xFFFFFF), 91), rnd3 = hash2((int)(id & 0xFFFFFF), 53);
     std::string type = tagOf(e, "building"), shapeTag = tagOf(e, "roof:shape");
+    bool part = partOf > 0;
+    if (part) { type = tagOf(e, "building:part"); if (type == "yes") type.clear(); }
     float htTag = std::strtof(tagOf(e, "height").c_str(), nullptr);
     float levels = std::strtof(tagOf(e, "building:levels").c_str(), nullptr);
     float roofLv = std::strtof(tagOf(e, "roof:levels").c_str(), nullptr);
@@ -808,7 +1019,7 @@ static void buildingMesh(std::vector<Vertex>& out, const std::vector<float>& pol
     bool shed = type == "garage" || type == "garages" || type == "shed" || type == "carport" || type == "hut" || type == "roof" || type == "service" || type == "kiosk";
     bool industrial = type == "industrial" || type == "warehouse" || type == "factory" || type == "hangar";
     bool commercial = type == "commercial" || type == "retail" || type == "office" || type == "supermarket" || type == "hotel";
-    bool church = type == "church" || type == "cathedral" || type == "chapel" || type == "mosque" || type == "temple";
+    bool church = type == "church" || type == "cathedral" || type == "chapel" || type == "mosque" || type == "temple" || partOf == 2;
 
     // ----- Huellbox (kleinste orientierte Box) -----
     float ux = 1, uz = 0, hu = 0, hv = 0, cu = 0, cv = 0;
@@ -843,6 +1054,7 @@ static void buildingMesh(std::vector<Vertex>& out, const std::vector<float>& pol
         else if (s == "skillion" || s == "lean_to") shape = SKILLION;
         else if (s == "dome" || s == "onion") shape = DOME;
         else if (s == "flat") shape = FLAT;
+        else if (part) shape = FLAT;   // Bauteile ohne Dachangabe: flach (das 3D-Modell beschreibt die Form selbst)
         else if (!shed && !industrial && !commercial && !church) {
             bool small = std::fabs(area) < 320 && (levels > 0 ? levels <= 4 : (htTag > 0 ? htTag <= 14 : true));
             bool houseish = house || (type == "yes" || type.empty()) || type == "apartments" || type == "dormitory";
@@ -875,7 +1087,7 @@ static void buildingMesh(std::vector<Vertex>& out, const std::vector<float>& pol
     case SKILLION: rh = clampv(hv * 0.35f, 0.7f, 3.0f); break;
     default: break;
     }
-    if (roofHTag > 0 && shape != FLAT) rh = clampv(roofHTag, 0.5f, 25.0f);
+    if (roofHTag > 0 && shape != FLAT) rh = clampv(roofHTag, 0.5f, part || church ? 150.0f : 25.0f);   // Turmhelme bis 150 m (Stephansdom: 46 m)
     else if (roofLv > 0 && shape != FLAT) rh = clampv(roofLv * 2.2f, 0.8f, 12.0f);
     if (htTag > 0) eave = shape == FLAT ? htTag : std::max(htTag - rh, std::min(htTag, 2.5f));
     else if (levels > 0) eave = levels * 3.1f + 0.8f;
@@ -887,6 +1099,7 @@ static void buildingMesh(std::vector<Vertex>& out, const std::vector<float>& pol
     else if (std::fabs(area) < 40) eave = 3.0f + rnd * 1.2f;
     else eave = (std::fabs(area) > 600 ? 9.0f : 6.0f) + rnd * 6.0f;
     eave = clampv(eave, 2.2f, 400.0f);
+    if (minH > 0) eave = std::max(eave, minH + 0.5f);
     if (eave + rh > 30 && shape != FLAT && htTag <= 0) rh = std::min(rh, 3.0f);
 
     // ----- Farben -----
@@ -916,10 +1129,10 @@ static void buildingMesh(std::vector<Vertex>& out, const std::vector<float>& pol
     wall = shade(wall, jit);
     roof = shade(roof, 0.95f + 0.1f * rnd);
     if (!glass && (commercial || (eave > 18 && type != "residential" && type != "apartments")) && htTag <= 0 && rnd3 < 0.45f) glass = true; // Buerotuerme: Glasfassade
-    wall.a = glass ? 170 : 255;
+    wall.a = glass ? 170 : (church ? 100 : 255);   // Kirchen: Steinfassade ohne Fensterraster (Alpha <= 0,5)
     roof.a = 0; // alpha 0 = Dach (keine Fenster)
 
-    float base = lo - 2.5f, top = hi + eave;   // Sockel reicht tief: das Gelaende neben Strassen wird an die Fahrbahn angepasst (bis ca. 1-2 m abgesenkt)
+    float base = minH > 0 ? hi + minH : lo - 2.5f, top = hi + eave;   // Sockel reicht tief: das Gelaende neben Strassen wird an die Fahrbahn angepasst (bis ca. 1-2 m abgesenkt)
 
     // ----- Dachflaechen: Regionen (Halbebenen in u/v) und Hoehenfunktion -----
     std::vector<std::vector<HalfPlane>> regions;
@@ -1019,6 +1232,17 @@ static void buildingMesh(std::vector<Vertex>& out, const std::vector<float>& pol
             roofPoly(pts);
         }
     }
+    if (minH > 0) { // schwebendes Teil: Unterseite schliessen
+        std::vector<int> tri;
+        triangulate(poly, tri);
+        Color bc = shade(wall, 0.7f);
+        bc.a = 0;
+        for (size_t t = 0; t + 2 < tri.size(); t += 3) {
+            Vec3 v[3];
+            for (int q = 0; q < 3; q++) v[q] = {poly[tri[t + q] * 2], base, poly[tri[t + q] * 2 + 1]};
+            emit(v[0], v[1], v[2], bc);
+        }
+    }
 }
 
 // ---------- Kartenfragen: vom Spieler bestaetigte Korrekturen (dauerhaft in maps/map_overrides.json) ----------
@@ -1083,6 +1307,7 @@ struct WayTmp {
     bool lanesExplicit = false;
     bool bridge = false, tunnel = false;   // bridge=*, tunnel=yes
     bool under = false, covered = false;   // Unterfuehrung/Einschnitt (layer < 0 oder covered=yes ohne Tunnel): Fahrbahn wird abgesenkt, Gelaende ausgeschnitten
+    bool passage = false;                  // reine Durchfahrt unter einem Gebaeude (building_passage/covered, Ebene 0): liegt auf Strassenniveau
     bool inferred = false;                 // Spurzahl stammt von einem Nachbarabschnitt (kein eigener lanes-Tag)
     float widthTag = 0;                    // width=* in Metern, 0 = nicht angegeben
     bool speedTag = false, link = false;   // maxspeed explizit gesetzt, *_link-Strasse (Auf-/Abfahrt)
@@ -1090,11 +1315,27 @@ struct WayTmp {
     int layer = 0;                         // layer=*
     int lanesBack = 0;                     // Spuren links der Mittellinie (Gegenrichtung); 0 = symmetrisch
     std::string turnF, turnB;              // turn:lanes in Fahrtrichtung / Gegenrichtung (links nach rechts)
+    float placePos = -1;                   // placement=*: Lage der Weglinie in Spuren vom linken Fahrbahnrand (-1 = Mitte)
+    float cOff = 0;                        // Versatz der Fahrbahnmitte zur Weglinie (+ = rechts); Zusatzspuren liegen auf ihrer echten Seite
+    bool pocketF = false, pocketB = false; // Abbiegespur bis zum Knoten am Ende (vorwaerts) bzw. Anfang (rueckwaerts): dort kein Keil
+    float gapL = -1, gapR = -1;            // Shader: wo eine Teilspur entsteht, wenn der linke/rechte Rand einlaeuft (Spuren von links; -1 = rechts)
     int klass, lanes, flags, oneway, name;
     float hw, maxspeed;
     std::vector<float> px, pz;
     std::vector<int64_t> nodes;
 };
+
+// turn:lanes (links nach rechts): Zahl der reinen Linksabbiegespuren am linken Rand und der reinen Rechtsabbiegespuren am rechten Rand
+static void turnPockets(const std::string& spec, int& kl, int& kr) {
+    kl = kr = 0;
+    if (spec.empty()) return;
+    std::vector<std::string> tok;
+    { std::string cur; for (char ch : spec) { if (ch == '|') { tok.push_back(cur); cur.clear(); } else cur += ch; } tok.push_back(cur); }
+    auto pureL = [](const std::string& t) { return t.find("left") != std::string::npos && t.find("through") == std::string::npos && t.find("right") == std::string::npos; };
+    auto pureR = [](const std::string& t) { return t.find("right") != std::string::npos && t.find("through") == std::string::npos && t.find("left") == std::string::npos; };
+    while (kl < (int)tok.size() && pureL(tok[kl])) kl++;
+    while (kr < (int)tok.size() - kl && pureR(tok[tok.size() - 1 - kr])) kr++;
+}
 
 // ---------- Gewaesser (OpenStreetMap: natural=water, Flussufer, Fluesse/Kanaele/Baeche) ----------
 // Die Umrisse werden auf ein 4-m-Raster gezeichnet (Scanline, gerade-ungerade-Regel: Inseln bleiben frei),
@@ -1125,6 +1366,32 @@ static bool fetchWater(int cx, int cy, json& j) {
     return false;
 }
 
+// ---------- Bauteile (OpenStreetMap, "Simple 3D Buildings": building:part mit Hoehe, Unterkante und Dachform) ----------
+// Wahrzeichen wie der Stephansdom sind so als 3D-Modell erfasst (Suedturm 138 m mit Turmhelm, Langhausdach, Kapellen).
+static bool fetchParts(int cx, int cy, json& j) {
+    char cache[128];
+    snprintf(cache, sizeof cache, "cache/osm/parts_14_%d_%d.json", cx, cy);
+    std::vector<uint8_t> data;
+    if (readFile(cache, data)) {
+        j = json::parse(data.begin(), data.end(), nullptr, false);
+        if (!j.is_discarded() && j.contains("elements")) return true;
+    }
+    double n = myToLat(cy / 16384.0), s = myToLat((cy + 1) / 16384.0), w = cx / 16384.0 * 360 - 180, e = (cx + 1) / 16384.0 * 360 - 180;
+    char q[512];
+    snprintf(q, sizeof q, "[out:json][timeout:60];way[\"building:part\"](%.6f,%.6f,%.6f,%.6f);out tags geom;", s, w, n, e);
+    static const char* servers[] = {"https://overpass.openstreetmap.fr/api/interpreter", "https://overpass-api.de/api/interpreter",
+                                    "https://overpass.private.coffee/api/interpreter"};
+    for (int attempt = 0; attempt < 4; attempt++) {
+        std::string url = std::string(servers[attempt % 3]) + "?data=" + urlEncode(q);
+        int st = 0;
+        if (httpRequest(url, data, st) && st == 200) {
+            j = json::parse(data.begin(), data.end(), nullptr, false);
+            if (!j.is_discarded() && j.contains("elements") && !j.contains("remark")) { writeFile(cache, data); return true; }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500 * (attempt + 1)));
+    }
+    return false;
+}
 
 // ---------- Landnutzung (OpenStreetMap): Wald, Acker, Wiese, Obst/Wein, bebaut ----------
 // Raster je Zoom-14-Kachel in Mercator-Koordinaten (unabhaengig vom Ursprung), 512 x 512 Zellen (ca. 4,8 m).
@@ -1409,7 +1676,9 @@ static void buildChunk(World::Impl* d, GeoRef g, int cx, int cy) {
             d->landArrived.push_back({cx, cy});
         });
     }
+    ElevPin pin(d->elev);   // Strassenprofile, Gelaendeanpassung und Gebaeude aus einem festen Datenstand
     ChunkRes r;
+    r.es = pin.s;
     r.gen = g.gen; r.cx = cx; r.cy = cy;
     r.x0 = (float)((cx / 16384.0 - g.mx0) * g.S); r.x1 = (float)(((cx + 1) / 16384.0 - g.mx0) * g.S);
     r.z0 = (float)((cy / 16384.0 - g.my0) * g.S); r.z1 = (float)(((cy + 1) / 16384.0 - g.my0) * g.S);
@@ -1429,6 +1698,31 @@ static void buildChunk(World::Impl* d, GeoRef g, int cx, int cy) {
         std::unordered_map<int64_t, int> junction;
         std::vector<WayTmp> ways;
         std::unordered_map<std::string, int> nameIdx;
+        // Bauteile (building:part): Gebaeude, deren Grundflaeche zum Grossteil aus Teilen besteht, werden nur aus den Teilen gezeichnet
+        struct PartTmp { const json* e; std::vector<float> poly; float cx, cz, area, lo = 0, hi = 0, outlineH = -1; int parent = -1; bool church = false; };
+        std::vector<PartTmp> parts;
+        json partsJ;
+        if (fetchParts(cx, cy, partsJ))
+            for (const json& e : partsJ["elements"]) {
+                if (e.value("type", "") != "way" || !e.contains("geometry")) continue;
+                const json& gm = e["geometry"];
+                int n = (int)gm.size();
+                if (n < 4 || n > 300) continue;
+                std::vector<float> px(n), pz(n);
+                for (int i = 0; i < n; i++) { px[i] = (float)((lonToMx(gm[i].value("lon", 0.0)) - g.mx0) * g.S); pz[i] = (float)((latToMy(gm[i].value("lat", 0.0)) - g.my0) * g.S); }
+                if (std::hypot(px[0] - px[n - 1], pz[0] - pz[n - 1]) > 0.05f) continue;   // offen
+                n--;
+                PartTmp p;
+                p.e = &e;
+                float area = 0, mx = 0, mz = 0;
+                for (int i = 0; i < n; i++) { int k = (i + 1) % n; area += px[i] * pz[k] - px[k] * pz[i]; mx += px[i]; mz += pz[i]; }
+                area *= 0.5f;
+                if (std::fabs(area) < 1.0f) continue;
+                p.poly.resize(n * 2);
+                for (int i = 0; i < n; i++) { int s2 = area > 0 ? i : n - 1 - i; p.poly[i * 2] = px[s2]; p.poly[i * 2 + 1] = pz[s2]; }
+                p.cx = mx / n; p.cz = mz / n; p.area = std::fabs(area);
+                parts.push_back(std::move(p));
+            }
         const json& els = j["elements"];
         for (const json& e : els) {
             std::string type = e.value("type", "");
@@ -1493,19 +1787,34 @@ static void buildChunk(World::Impl* d, GeoRef g, int cx, int cy) {
                 { std::string bt = tagOf(e, "bridge"), tt = tagOf(e, "tunnel"); w.bridge = !bt.empty() && bt != "no"; w.tunnel = tt == "yes" || tt == "avalanche_protector";
                   std::string cv = tagOf(e, "covered"); int ly = atoi(tagOf(e, "layer").c_str());
                   w.covered = cv == "yes" || tt == "building_passage";
+                  w.passage = w.covered && ly >= 0;   // Gebaeude sind nicht im Gelaendemodell: nichts abzusenken
                   // Kurze Tunnel in der Stadt (Unterfuehrung unter einem Brueckenkopf, einer Kreuzung): wie eine ueberdeckte Unterfuehrung
                   // behandeln, also Fahrbahn absenken und Gelaende ausschneiden. Als "Tunnel" lagen sie kaum unter dem Gelaende, und die Strasse
                   // darueber wurde stattdessen 5,6 m angehoben (Linzer Nibelungenbruecke: Brueckenkopf auf 264,6 m, Tunnelroehre ragte heraus).
                   if (w.tunnel && !w.bridge && klass <= 6) {
                       float len = 0;
                       for (size_t i = 0; i + 1 < w.px.size(); i++) len += std::hypot(w.px[i + 1] - w.px[i], w.pz[i + 1] - w.pz[i]);
-                      if (len < 150.0f) { w.tunnel = false; w.covered = true; }
+                      if (len < 150.0f) { w.tunnel = false; w.covered = true; w.passage = false; }
                   }
                   w.under = !w.bridge && !w.tunnel && klass <= 6 && (w.covered || ly < 0); }
                 // Spuren je Richtung: die Mittellinie liegt nach lanes:backward (links der Wegrichtung) statt in der Mitte
                 if (w.oneway == 0 && (w.flags & 1) && lanesTag > 0) {
                     int bk = lanesBwd > 0 ? lanesBwd : (lanesFwd > 0 ? w.lanes - lanesFwd : 0);
                     if (bk > 0 && bk < w.lanes && bk * 2 != w.lanes) { w.lanesBack = std::min(bk, 7); w.flags |= w.lanesBack << 5; }
+                }
+                {   // placement=*: wo die Weglinie relativ zu den Spuren liegt (left_of:N, middle_of:N, right_of:N; transition = wie Mitte)
+                    std::string pl = tagOf(e, "placement");
+                    if (pl.empty()) pl = tagOf(e, "placement:forward");
+                    size_t cp = pl.find(':');
+                    if (cp != std::string::npos) {
+                        int nn = atoi(pl.c_str() + cp + 1);
+                        std::string kind = pl.substr(0, cp);
+                        if (nn >= 1 && nn <= w.lanes) {
+                            if (kind == "left_of") w.placePos = (float)(nn - 1);
+                            else if (kind == "middle_of") w.placePos = nn - 0.5f;
+                            else if (kind == "right_of") w.placePos = (float)nn;
+                        }
+                    }
                 }
                 // Abbiegepfeile (turn:lanes): Einbahn = alle Spuren, sonst je Richtung
                 if (w.oneway == 1) w.turnF = tagOf(e, "turn:lanes");
@@ -1552,19 +1861,71 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                 float lo = 1e9f, hi = -1e9f;
                 Building b;
                 b.minx = b.minz = 1e9f; b.maxx = b.maxz = -1e9f;
+                {   // Tankstellendach, Carport, Ueberbau ueber einer Durchfahrt: sichtbar, aber durchfahrbar
+                    std::string bt = tagOf(e, "building");
+                    float minH = std::strtof(tagOf(e, "min_height").c_str(), nullptr);
+                    int minLv = atoi(tagOf(e, "building:min_level").c_str());
+                    b.solid = !(bt == "roof" || bt == "carport" || bt == "canopy" || bt == "bridge" || minH > 1.8f || minLv > 0 || tagOf(e, "layer").find('-') == 0);
+                }
                 for (int i = 0; i < n; i++) {
                     float h = H(poly[i * 2], poly[i * 2 + 1]);
                     lo = std::min(lo, h); hi = std::max(hi, h);
                     b.minx = std::min(b.minx, poly[i * 2]); b.maxx = std::max(b.maxx, poly[i * 2]);
                     b.minz = std::min(b.minz, poly[i * 2 + 1]); b.maxz = std::max(b.maxz, poly[i * 2 + 1]);
                 }
+                // Bauteile in diesem Grundriss: gemeinsame Bodenhoehe; deckt ihre Flaeche den Grossteil ab, entfaellt der Grundriss-Block
+                float partA = 0;
+                std::string bt0 = tagOf(e, "building");
+                bool churchB = bt0 == "church" || bt0 == "cathedral" || bt0 == "chapel" || tagOf(e, "amenity") == "place_of_worship";
+                std::vector<int> mine;
+                for (int pi = 0; pi < (int)parts.size(); pi++) {
+                    PartTmp& p = parts[pi];
+                    if (p.parent >= 0 || p.cx < b.minx || p.cx > b.maxx || p.cz < b.minz || p.cz > b.maxz || !pointInPoly(poly, p.cx, p.cz)) continue;
+                    p.parent = (int)r.buildings.size(); p.lo = lo; p.hi = hi; p.church = churchB;
+                    partA += p.area;
+                    mine.push_back(pi);
+                }
+                bool hideOutline = partA > 0.5f * std::fabs(area);
+                if (!hideOutline && !mine.empty()) { // Grundriss bleibt: nur Teile zeichnen, die darueber hinausragen (sonst flimmern deckungsgleiche Waende)
+                    float oh = std::strtof(tagOf(e, "height").c_str(), nullptr);
+                    if (oh <= 0) oh = std::strtof(tagOf(e, "building:levels").c_str(), nullptr) * 3.1f;
+                    for (int pi : mine) parts[pi].outlineH = oh;
+                }
                 Color roofSample;
                 bool haveSample = !roofTiles.empty() && sampleRoof(roofTiles, g, poly, cxm, czm, roofSample);
-                buildingMesh(r.bldV, poly, e, id, lo, hi, area, haveSample ? &roofSample : nullptr);
+                if (!hideOutline) buildingMesh(r.bldV, poly, e, id, lo, hi, area, haveSample ? &roofSample : nullptr);
                 b.poly = std::move(poly);
                 r.buildings.push_back(std::move(b));
             }
         }
+        // ----- Bauteile zeichnen -----
+        int nParts = 0;
+        for (PartTmp& p : parts) {
+            if (!inside(p.cx, p.cz)) continue;
+            const json& e = *p.e;
+            float minH = std::strtof(tagOf(e, "min_height").c_str(), nullptr);
+            if (minH <= 0) minH = std::strtof(tagOf(e, "building:min_level").c_str(), nullptr) * 3.1f;
+            float ht = std::strtof(tagOf(e, "height").c_str(), nullptr);
+            if (p.outlineH > 0 && minH <= 0.1f && (ht <= 0 || ht <= p.outlineH + 0.5f)) continue;   // steckt im gezeichneten Grundriss
+            if (p.parent < 0) { // Teil ohne (geladenen) Grundriss: eigene Bodenhoehe, bei Bodenkontakt auch Hindernis
+                p.lo = 1e9f; p.hi = -1e9f;
+                Building b;
+                b.minx = b.minz = 1e9f; b.maxx = b.maxz = -1e9f;
+                for (size_t i = 0; i + 1 < p.poly.size(); i += 2) {
+                    float h = H(p.poly[i], p.poly[i + 1]);
+                    p.lo = std::min(p.lo, h); p.hi = std::max(p.hi, h);
+                    b.minx = std::min(b.minx, p.poly[i]); b.maxx = std::max(b.maxx, p.poly[i]);
+                    b.minz = std::min(b.minz, p.poly[i + 1]); b.maxz = std::max(b.maxz, p.poly[i + 1]);
+                }
+                if (minH <= 1.8f && p.area > 6) { b.poly = p.poly; r.buildings.push_back(std::move(b)); }
+            }
+            int64_t id = e.value("id", (int64_t)0);
+            std::string pt = tagOf(e, "building:part");
+            bool ch = p.church || pt == "church" || pt == "chapel" || pt == "cathedral";
+            buildingMesh(r.bldV, p.poly, e, id, p.lo, p.hi, p.area, nullptr, std::max(0.0f, minH), ch ? 2 : 1);
+            nParts++;
+        }
+        if (nParts) logMsg("OSM-Kachel %d/%d: %d Bauteile (3D-Gebaeude)", cx, cy, nParts);
         // ----- Kreisverkehre erkennen: Wege mit junction=roundabout, die zusammenhaengen und einen Kreis bilden -----
         struct RingGroup { float cx = 0, cz = 0, R = 0, hw = 0; bool done = false; };
         std::vector<RingGroup> rgroups;
@@ -1674,6 +2035,10 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                         }
                     nb[side++] = cnt == 1 ? lanesO : 0;
                 }
+                int kl1, kr1, kl2, kr2;
+                turnPockets(w.turnF, kl1, kr1); turnPockets(w.turnB, kl2, kr2);
+                bool pocket = kl1 + kr1 + kl2 + kr2 > 0;
+                if (nb[0] > 0 && nb[0] == nb[1] && nb[0] < w.lanes && pocket) continue;   // echte Abbiegespur (turn:lanes): behalten und als Abbiegespur bauen
                 if (nb[0] > 0 && nb[0] == nb[1] && nb[0] != w.lanes) {
                     w.lanes = nb[0];
                     float width = w.widthTag > 0 ? w.widthTag : w.lanes * laneW[w.klass] + (w.klass <= 1 ? 1.5f : 0.4f);
@@ -1734,7 +2099,7 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
         struct JN { float x, z, hw; float y = -1e9f; };   // y: Fahrbahnhoehe (Bruecke/Rampe), sonst Gelaende
         std::unordered_map<int64_t, JN> jmap;
         // ===== Strassengeometrie in drei Schritten: (1) glaetten + teilen, (2) Hoehenfuehrung, (3) Netze bauen =====
-        struct WayGeo { std::vector<float> sx, sz, rx, rz, rd, ry, cumS, wedge, gy, gs; bool bridge = false, tunnel = false, cut = false, raised = false; };   // raised: Bauwerk/Rampe/Damm (eigene Boeschung)   // gy: Gelaendehoehe, cut: liegt im Einschnitt   // wedge: erlaubte Halbbreite je Stuetzpunkt (Rampenkeil)
+        struct WayGeo { std::vector<float> sx, sz, rx, rz, rd, ry, cumS, wedge, gy, gs; float maxE = 0; bool bridge = false, tunnel = false, cut = false, raised = false; };   // raised: Bauwerk/Rampe/Damm (eigene Boeschung)   // gy: Gelaendehoehe, cut: liegt im Einschnitt   // wedge: erlaubte Halbbreite je Stuetzpunkt (Rampenkeil)
         std::vector<WayGeo> wg(ways.size());
         for (size_t wi = 0; wi < ways.size(); wi++) { // (1) Linie glaetten (Kreuzungsknoten bleiben exakt), in ~5-m-Schritte teilen
             const WayTmp& w = ways[wi];
@@ -1877,8 +2242,12 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                     B[o0 + k] = (float)(den > 1e-6 * S0 * S0 * sg * sg ? (S2 * T0 - S1 * T1) / den : T0 / S0);
                 }
             }
-            for (int it = 0; it < 4 && !members.empty(); it++) {
-                std::vector<float> acc(TOT, 0.0f);
+            // Gemeinsame Knoten angleichen. Der Versatz jedes Knotens klingt ueber 30 m entlang des Weges ab; liegen mehrere Knoten nah beieinander
+            // (dichte Kreuzungen), wird ihr Versatz GEMITTELT (gewichtet), nicht addiert. Frueher wurde addiert: die Korrekturen schaukelten sich
+            // auf (Linz: 20 m Unterschied am selben Knoten), und ueber den Aufschlag E schwebten danach ganze Viertel 10 m ueber dem Gelaende.
+            // Zum Schluss werden die Knoten exakt auf ihren Mittelwert gesetzt.
+            for (int it = 0; it < 12 && !members.empty(); it++) {
+                std::vector<float> num(TOT, 0.0f), den(TOT, 0.0f);
                 bool any = false;
                 for (const auto& mem : members) {
                     float avg = 0;
@@ -1891,12 +2260,18 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                         size_t wi = wayOf[gi], o0 = off[wi];
                         const WayGeo& G = wg[wi];
                         int k = (int)(gi - o0), m = (int)G.rx.size();
-                        for (int q = k; q >= 0 && G.rd[k] - G.rd[q] < 30.0f; q--) { float u = 1.0f - (G.rd[k] - G.rd[q]) / 30.0f; acc[o0 + q] += dv * u * u * (3 - 2 * u); }
-                        for (int q = k + 1; q < m && G.rd[q] - G.rd[k] < 30.0f; q++) { float u = 1.0f - (G.rd[q] - G.rd[k]) / 30.0f; acc[o0 + q] += dv * u * u * (3 - 2 * u); }
+                        for (int q = k; q >= 0 && G.rd[k] - G.rd[q] < 30.0f; q--) { float u = 1.0f - (G.rd[k] - G.rd[q]) / 30.0f, w = u * u * (3 - 2 * u); num[o0 + q] += dv * w; den[o0 + q] += w; }
+                        for (int q = k + 1; q < m && G.rd[q] - G.rd[k] < 30.0f; q++) { float u = 1.0f - (G.rd[q] - G.rd[k]) / 30.0f, w = u * u * (3 - 2 * u); num[o0 + q] += dv * w; den[o0 + q] += w; }
                     }
                 }
                 if (!any) break;
-                for (size_t gi = 0; gi < TOT; gi++) B[gi] += acc[gi];
+                for (size_t gi = 0; gi < TOT; gi++) if (den[gi] > 0) B[gi] += num[gi] / std::max(1.0f, den[gi]);   // konvexe Mischung: kein Ueberschwingen
+            }
+            for (const auto& mem : members) {   // exakt gleich (Rest der Iteration ist nur noch Millimeter)
+                float avg = 0;
+                for (size_t gi : mem) avg += B[gi];
+                avg /= (float)mem.size();
+                for (size_t gi : mem) B[gi] = avg;
             }
             const std::vector<float> smH(B);   // geglaettete Bodenhoehe (vor Bauwerken), z. B. fuer Deckel von Unterfuehrungen
             if (anyStruct) {
@@ -1911,34 +2286,68 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                         if (G.bridge) B[gi] = std::max(h0 + (h1 - h0) * (G.rd[k] / L), gH[gi] + 0.1f);
                         else B[gi] = gH[gi] - std::min(7.0f, 0.085f * std::min(G.rd[k], L - G.rd[k]));
                     }
-                    if (G.bridge) // Steigung begrenzen: wo das Hoehenmodell (Gebaeude, Boeschungen) ueber der Geraden liegt, wurde die Bruecke sonst steil und buckelig
+                    if (G.bridge) { // Buckel ueber der Geraden zwischen den Enden weich auslaufen lassen (nur der Ueberstand, nicht die Gerade selbst:
+                                    // sonst blieb das tiefere Ende einer Bruecke am Hang in der Luft haengen)
+                        std::vector<float> X(m);
+                        for (int k = 0; k < m; k++) X[k] = B[off[wi] + k] - (h0 + (h1 - h0) * (G.rd[k] / L));
                         for (int pass = 0; pass < 2; pass++) {
-                            for (int k = 1; k < m; k++) B[off[wi] + k] = std::max(B[off[wi] + k], B[off[wi] + k - 1] - SM[wi] * (G.rd[k] - G.rd[k - 1]));
-                            for (int k = m - 2; k >= 0; k--) B[off[wi] + k] = std::max(B[off[wi] + k], B[off[wi] + k + 1] - SM[wi] * (G.rd[k + 1] - G.rd[k]));
+                            for (int k = 1; k < m; k++) X[k] = std::max(X[k], X[k - 1] - SM[wi] * (G.rd[k] - G.rd[k - 1]));
+                            for (int k = m - 2; k >= 0; k--) X[k] = std::max(X[k], X[k + 1] - SM[wi] * (G.rd[k + 1] - G.rd[k]));
                         }
+                        for (int k = 0; k < m; k++) B[off[wi] + k] = h0 + (h1 - h0) * (G.rd[k] / L) + X[k];
+                    }
                 }
                 // ---- Unterfuehrungen: Das Hoehenmodell enthaelt den Bahndamm/die Bruecke darueber, die Strasse wuerde als Buckel darueber fuehren.
                 //      Zielhoehe = Gerade zwischen den tiefsten Gelaendepunkten vor und hinter dem Abschnitt (bis 90 m in Verlaengerung);
                 //      die Tiefe D >= 0 klingt auf den Anschlussstrassen mit der Steigungsgrenze ab (gleiche Rechnung wie der Aufschlag E, nur nach unten).
                 std::vector<float> Dp(TOT, 0.0f);
                 bool anyUnder = false;
+                // Unterfuehrungen bestehen in OSM oft aus mehreren Stuecken hintereinander (Wiener Neustadt, Kollonitschgasse: zwei je 25 m).
+                // Jedes Stueck sah "hinter" seinem Ende nur das naechste Stueck - also wieder den Damm - und die Strasse bekam in der Mitte
+                // einen Buckel von fast 3 m. Deshalb: angrenzende Unterfuehrungsstuecke gehoeren zur selben Durchfahrt (chainLen).
+                std::unordered_map<int64_t, std::vector<int>> underAt;   // Knoten -> Unterfuehrungsstuecke mit diesem Endknoten
+                for (size_t wi = 0; wi < NW; wi++)
+                    if (ways[wi].under && !ways[wi].passage && wg[wi].rx.size() >= 2 && !ways[wi].nodes.empty()) {
+                        underAt[ways[wi].nodes.front()].push_back((int)wi);
+                        underAt[ways[wi].nodes.back()].push_back((int)wi);
+                    }
+                auto chainLen = [&](int wi, bool atEnd) { // Laenge der weiteren Unterfuehrungsstuecke hinter Anfang/Ende von wi
+                    float len = 0;
+                    int cur = wi;
+                    int64_t node = atEnd ? ways[wi].nodes.back() : ways[wi].nodes.front();
+                    for (int step = 0; step < 6; step++) {
+                        auto it = underAt.find(node);
+                        if (it == underAt.end()) break;
+                        int nx = -1;
+                        for (int o : it->second) if (o != cur && o != wi) { nx = o; break; }
+                        if (nx < 0) break;
+                        len += wg[nx].rd.back();
+                        node = ways[nx].nodes.front() == node ? ways[nx].nodes.back() : ways[nx].nodes.front();
+                        cur = nx;
+                    }
+                    return len;
+                };
                 for (size_t wi = 0; wi < NW; wi++) {
                     const WayTmp& w = ways[wi];
                     const WayGeo& G = wg[wi];
                     int m = (int)G.rx.size();
-                    if (!w.under || m < 2) continue;
-                    auto lowBeyond = [&](int k0, int k1) { // vom Punkt k0 in Richtung weg von k1
+                    if (!w.under || w.passage || m < 2) continue;
+                    auto lowBeyond = [&](int k0, int k1, float extra) { // vom Punkt k0 in Richtung weg von k1, hinter weiteren Unterfuehrungsstuecken
                         float dx = G.rx[k0] - G.rx[k1], dz = G.rz[k0] - G.rz[k1], l = std::max(1e-3f, std::hypot(dx, dz));
                         dx /= l; dz /= l;
-                        float lo = gH[off[wi] + k0];
-                        for (float s2 = 12.0f; s2 <= 90.0f; s2 += 13.0f) lo = std::min(lo, H(G.rx[k0] + dx * s2, G.rz[k0] + dz * s2));
+                        float lo = extra > 0 ? 1e9f : gH[off[wi] + k0];
+                        // nur kurz hinter dem Ende: weiter draussen faellt ein Hang ohnehin ab, das galt frueher als "Damm" und die Strasse wurde vergraben
+                        for (float s2 : {10.0f, 18.0f, 26.0f}) lo = std::min(lo, H(G.rx[k0] + dx * (extra + s2), G.rz[k0] + dz * (extra + s2)));
                         return lo;
                     };
-                    float lA = lowBeyond(0, 1), lB = lowBeyond(m - 1, m - 2), L = std::max(0.1f, G.rd[m - 1]);
+                    float eA = chainLen((int)wi, false), eB = chainLen((int)wi, true);
+                    float lA = lowBeyond(0, 1, eA), lB = lowBeyond(m - 1, m - 2, eB), L = std::max(0.1f, G.rd[m - 1]), T = eA + L + eB;
+                    auto line = [&](int k) { return lA + (lB - lA) * ((eA + G.rd[k]) / T); };   // Gerade ueber die ganze Durchfahrt
+                    if (const char* wd = std::getenv("WR_WAYDBG")) if (atoll(wd) == w.id) logMsg("WAYDBG kette davor %.1f m, danach %.1f m, tief %.2f / %.2f", eA, eB, lA, lB);
                     float mxD = 0;
-                    for (int k = 0; k < m; k++) mxD = std::max(mxD, gH[off[wi] + k] - (lA + (lB - lA) * (G.rd[k] / L)));
+                    for (int k = 0; k < m; k++) mxD = std::max(mxD, gH[off[wi] + k] - line(k));
                     if (mxD < 0.9f) continue;   // kein Damm im Hoehenmodell: nichts zu tun
-                    for (int k = 0; k < m; k++) Dp[off[wi] + k] = clampv(gH[off[wi] + k] - (lA + (lB - lA) * (G.rd[k] / L)), 0.0f, 9.0f);
+                    for (int k = 0; k < m; k++) Dp[off[wi] + k] = clampv(gH[off[wi] + k] - line(k), 0.0f, 9.0f);
                     anyUnder = true;
                 }
                 // Strasse unter einer Bahnbruecke: mindestens 4,8 m unter der Oberkante (Gleise). Liegt die Bahn im Hoehenmodell auf einem Damm,
@@ -1980,6 +2389,7 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                                 for (float s2 : {25.0f, 40.0f, 55.0f}) { lo = std::min(lo, H(px + dx * s2, pz + dz * s2)); lo = std::min(lo, H(px - dx * s2, pz - dz * s2)); }
                                 float need = clampv(std::max(top - lo, 4.8f), 0.0f, 8.0f);
                                 float rc = G.rd[k] + tb * (G.rd[k + 1] - G.rd[k]);
+                                if (const char* wd = std::getenv("WR_WAYDBG")) if (atoll(wd) == w.id) logMsg("WAYDBG bahn kreuzt bei rd=%.1f top=%.2f lo=%.2f need=%.2f", rc, top, lo, need);
                                 for (int q = 0; q < m; q++) if (std::fabs(G.rd[q] - rc) < 6.0f) { size_t gq = off[wi] + q; Dp[gq] = std::max(Dp[gq], std::max(0.0f, gH[gq] - (top - need))); }
                                 anyUnder = true;
                                 float rl = std::max(1e-3f, std::hypot(bx - ax, bz - az));
@@ -2020,18 +2430,76 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                             }
                     }
                 }
+                // Ketten aus Unterfuehrungsstuecken (je Kette: Stuetzpunkte in Fahrtrichtung mit Bogenlaenge)
+                struct ChainPt { size_t gi; float s; };
+                std::vector<std::vector<ChainPt>> chains;
+                {
+                    std::vector<char> seen(NW, 0);
+                    for (size_t w0 = 0; w0 < NW; w0++) {
+                        if (seen[w0] || !ways[w0].under || ways[w0].passage || wg[w0].rx.size() < 2 || ways[w0].nodes.empty()) continue;
+                        // zum Anfang der Kette laufen
+                        int cur = (int)w0; int64_t node = ways[w0].nodes.front();
+                        for (int step = 0; step < 8; step++) {
+                            auto it = underAt.find(node); int nx = -1;
+                            if (it != underAt.end()) for (int o : it->second) if (o != cur && !seen[o]) { nx = o; break; }
+                            if (nx < 0 || nx == (int)w0) break;
+                            node = ways[nx].nodes.front() == node ? ways[nx].nodes.back() : ways[nx].nodes.front();
+                            cur = nx;
+                        }
+                        // cur ist das erste Stueck, node sein aeusserer Knoten; jetzt vorwaerts sammeln
+                        std::vector<ChainPt> ch;
+                        float s0 = 0;
+                        for (int step = 0; step < 8 && cur >= 0 && !seen[cur]; step++) {
+                            seen[cur] = 1;
+                            const WayGeo& G = wg[cur];
+                            int m = (int)G.rx.size();
+                            bool fwd = ways[cur].nodes.front() == node;
+                            for (int q = 0; q < m; q++) { int k = fwd ? q : m - 1 - q; ch.push_back({off[cur] + k, s0 + (fwd ? G.rd[k] : G.rd[m - 1] - G.rd[k])}); }
+                            s0 += G.rd[m - 1];
+                            node = fwd ? ways[cur].nodes.back() : ways[cur].nodes.front();
+                            auto it = underAt.find(node); int nx = -1;
+                            if (it != underAt.end()) for (int o : it->second) if (o != cur && !seen[o]) { nx = o; break; }
+                            cur = nx;
+                        }
+                        if (ch.size() >= 2) chains.push_back(std::move(ch));
+                    }
+                }
                 if (anyUnder) {
+                    // Durchfahrt ohne Buckel und Wellen: je Stuetzpunkt die geforderte Hoechsthoehe R (Damm-Gerade, Lichte unter der Bahn),
+                    // daraus die untere Huelle mit hoechstens 8 % Steigung: B_i = min_j (R_j + 0,08 * |s_i - s_j|). R steht vorher fest
+                    // (keine Rueckkopplung ueber die Portale), die Zufahrten folgen danach ueber die normale Glaettung.
+                    std::vector<std::vector<float>> chainTgt(chains.size());
+                    for (size_t c = 0; c < chains.size(); c++) {
+                        const auto& ch = chains[c];
+                        chainTgt[c].resize(ch.size());
+                        for (size_t i = 0; i < ch.size(); i++) {
+                            float t = 1e9f;
+                            for (size_t j = 0; j < ch.size(); j++) t = std::min(t, gH[ch[j].gi] - Dp[ch[j].gi] + 0.08f * std::fabs(ch[i].s - ch[j].s));
+                            chainTgt[c][i] = t;
+                        }
+                    }
                     for (int round = 0; round < 80; round++) {
                         bool changed = false;
+                        for (size_t c = 0; c < chains.size(); c++)
+                            for (size_t i = 0; i < chains[c].size(); i++) {
+                                size_t gi = chains[c][i].gi;
+                                float nd = std::min(12.0f, gH[gi] - chainTgt[c][i]);
+                                if (nd > Dp[gi] + 1e-3f) { Dp[gi] = nd; changed = true; }
+                            }
                         for (size_t wi = 0; wi < NW; wi++) {
                             const WayGeo& G = wg[wi];
                             if (G.bridge || G.tunnel) continue;
+                            // Unterfuehrungsstuecke selbst nicht glaetten: unter einem steilen Damm aendert sich die Tiefe schneller als sm,
+                            // die Glaettung zog sonst die Portale nach unten und mit der Portalregel oben die ganze Durchfahrt (Aufschaukeln)
+                            if (ways[wi].under && !ways[wi].passage) continue;
                             int m = (int)G.rx.size();
                             size_t o0 = off[wi];
                             float sm = std::max(0.07f, SM[wi]);
-                            // Hoehe h = gH - D darf je Meter hoechstens um sm steigen/fallen
-                            for (int k = 1; k < m; k++) { float hPrev = gH[o0 + k - 1] - Dp[o0 + k - 1], lim = hPrev + sm * (G.rd[k] - G.rd[k - 1]); float need = gH[o0 + k] - lim; if (need > Dp[o0 + k] + 1e-3f) { Dp[o0 + k] = need; changed = true; } }
-                            for (int k = m - 2; k >= 0; k--) { float hNext = gH[o0 + k + 1] - Dp[o0 + k + 1], lim = hNext + sm * (G.rd[k + 1] - G.rd[k]); float need = gH[o0 + k] - lim; if (need > Dp[o0 + k] + 1e-3f) { Dp[o0 + k] = need; changed = true; } }
+                            // Die Tiefe D klingt je Meter um hoechstens sm ab (wie der Aufschlag E nach oben). Frueher wurde stattdessen die absolute
+                            // Steigung der Strasse begrenzt: jede Strasse an einem Hang steiler als sm wurde dann ohne jede Unterfuehrung immer tiefer
+                            // in den Berg gegraben (Linz: bis 20 m), und ueber die Knoten wurden die Nachbarstrassen um denselben Betrag angehoben.
+                            for (int k = 1; k < m; k++) { float need = Dp[o0 + k - 1] - sm * (G.rd[k] - G.rd[k - 1]); if (need > Dp[o0 + k] + 1e-3f) { Dp[o0 + k] = need; changed = true; } }
+                            for (int k = m - 2; k >= 0; k--) { float need = Dp[o0 + k + 1] - sm * (G.rd[k + 1] - G.rd[k]); if (need > Dp[o0 + k] + 1e-3f) { Dp[o0 + k] = need; changed = true; } }
                         }
                         for (const auto& mem : members) {
                             float low = 1e9f;
@@ -2049,6 +2517,16 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                         float mxD = 0;
                         for (int k = 0; k < m; k++) { size_t gi = off[wi] + k; mxD = std::max(mxD, Dp[gi]); B[gi] = gH[gi] - Dp[gi]; }
                         if (mxD > 0.25f) { G.cut = true; G.gy.assign(gH.begin() + off[wi], gH.begin() + off[wi] + m); }
+                    }
+                }
+                if (const char* wd = std::getenv("WR_WAYDBG")) { // Test: Hoehen je Stuetzpunkt eines Weges (OSM-ID) nach der Unterfuehrungsrechnung
+                    long long want = atoll(wd);
+                    for (size_t wi = 0; wi < NW; wi++) {
+                        if (ways[wi].id != want) continue;
+                        const WayGeo& G = wg[wi];
+                        logMsg("WAYDBG chunk %d/%d way %lld under=%d passage=%d covered=%d tunnel=%d bridge=%d layer=%d cut=%d anyUnder=%d m=%d", cx, cy, want, (int)ways[wi].under, (int)ways[wi].passage,
+                               (int)ways[wi].covered, (int)G.tunnel, (int)G.bridge, ways[wi].layer, (int)G.cut, (int)anyUnder, (int)G.rx.size());
+                        for (size_t k = 0; k < G.rx.size(); k++) logMsg("WAYDBG   k=%d rd=%.1f gH=%.2f Dp=%.2f B=%.2f", (int)k, G.rd[k], gH[off[wi] + k], Dp[off[wi] + k], B[off[wi] + k]);
                     }
                 }
                 const float CLEAR = 5.6f;
@@ -2094,6 +2572,16 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                 for (int outer = 0; outer < 3; outer++) { // 3 Durchlaeufe: uebereinanderliegende Stockwerke
                     computeLB();
                     for (size_t gi = 0; gi < TOT; gi++) E[gi] = std::max(E[gi], LB[gi]);
+                    // staerkste echte Quelle: Lichte ueber kreuzenden Strassen oder Hoehensprung an einem Knoten (Bruecken-/Tunnelende, Einschnitt).
+                    // Der Aufschlag laeuft von dort nur abwaerts aus und kann sie nie uebersteigen; Kreisschluesse ueber Knoten koennen ihn so
+                    // nicht mehr hochschaukeln.
+                    float srcMax = 0;
+                    for (size_t gi = 0; gi < TOT; gi++) srcMax = std::max(srcMax, E[gi]);
+                    for (const auto& mem : members) {
+                        float lo = 1e9f, hi = -1e9f;
+                        for (size_t gi : mem) { lo = std::min(lo, B[gi] + E[gi]); hi = std::max(hi, B[gi] + E[gi]); }
+                        srcMax = std::max(srcMax, hi - lo);
+                    }
                     for (int round = 0; round < 80; round++) { // Aufschlag klingt mit der Steigungsgrenze ab, an gemeinsamen Knoten gleich
                         bool changed = false;
                         for (size_t wi = 0; wi < NW; wi++) {
@@ -2106,14 +2594,34 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                         for (const auto& mem : members) {
                             float top = -1e9f;
                             for (size_t gi : mem) top = std::max(top, B[gi] + E[gi]);
-                            for (size_t gi : mem) { float e2 = top - B[gi]; if (e2 > E[gi] + 1e-4f) { E[gi] = e2; changed = true; } }
+                            for (size_t gi : mem) {
+                                float e2 = top - B[gi];
+                                if (e2 > E[gi] + 1e-4f) {
+                                    static int dumped = 0;
+                                    if (e2 - E[gi] > 1.0f && std::getenv("WR_ROADDUMP") && dumped < 25) {
+                                        dumped++;
+                                        std::string s;
+                                        for (size_t g2 : mem) { char t[160]; snprintf(t, sizeof t, " [way %lld k=%d B=%.1f E=%.1f br=%d]", (long long)ways[wayOf[g2]].id, (int)(g2 - off[wayOf[g2]]), B[g2], E[g2], (int)wg[wayOf[g2]].bridge); s += t; }
+                                        logMsg("ROADDUMP-MEM outer=%d round=%d hebt way %lld um %.1f:%s", outer, round, (long long)ways[wayOf[gi]].id, e2 - E[gi], s.c_str());
+                                    }
+                                    E[gi] = e2; changed = true;
+                                }
+                            }
                         }
                         if (!changed) break;
                     }
                     // Sicherheitsnetz: mehr als 10 m Aufschlag ueber der Grundhoehe gibt es nicht (Lichte 5,6 m + Platte). Groessere Werte
                     // entstanden durch sich gegenseitig hochschaukelnde Stockwerke (bis 70 m) und liefen ueber die Steigungsgrenze kilometerweit.
                     // Einheitliche Grenze fuer alle Wege, damit gemeinsame Knoten gleich hoch bleiben.
-                    for (size_t gi = 0; gi < TOT; gi++) E[gi] = std::min(E[gi], 10.0f);
+                    for (size_t gi = 0; gi < TOT; gi++) E[gi] = std::min(E[gi], std::min(10.0f, srcMax));
+                    if (std::getenv("WR_ROADDUMP") && outer == 2)
+                        for (size_t wi = 0; wi < NW; wi++) {
+                            float mlb = 0; size_t at = off[wi];
+                            for (size_t gi = off[wi]; gi < off[wi + 1]; gi++) if (LB[gi] > mlb) { mlb = LB[gi]; at = gi; }
+                            if (mlb > 0.5f) logMsg("ROADDUMP-LB chunk %d/%d way %lld '%s' kl=%d br=%d layer=%d LB=%.1f bei (%.0f,%.0f) B=%.1f",
+                                                   cx, cy, (long long)ways[wi].id, r.names[ways[wi].name].c_str(), ways[wi].klass, (int)wg[wi].bridge, ways[wi].layer, mlb,
+                                                   wg[wi].rx[at - off[wi]], wg[wi].rz[at - off[wi]], B[at]);
+                        }
                 }
             }
             // Jede Strasse bekommt ein eigenes Hoehenprofil (geglaettet, Bauwerke, Rampen). Grafik und Physik verwenden genau dieses Profil;
@@ -2124,6 +2632,7 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                 if (m < 2) continue;
                 float mx = 0;
                 for (int k = 0; k < m; k++) mx = std::max(mx, E[off[wi] + k]);
+                G.maxE = mx;
                 G.raised = G.bridge || G.tunnel || G.cut || mx > 0.12f;
                 G.ry.resize(m);
                 G.gy.assign(rawH.begin() + off[wi], rawH.begin() + off[wi + 1]);
@@ -2132,15 +2641,28 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                 if (G.raised)
                     for (int pass = 0; pass < 3; pass++) // Knicke an den Rampenfuessen ausrunden (nur nach oben, Mindesthoehen bleiben erhalten)
                         for (int k = 1; k + 1 < m; k++) { float avg = 0.25f * G.ry[k - 1] + 0.5f * G.ry[k] + 0.25f * G.ry[k + 1]; if (avg > G.ry[k]) G.ry[k] = avg; }
-                if (G.bridge || G.tunnel) continue;
-                const WayTmp& w = ways[wi];
-                float chw = w.hw + ((w.flags & 8) ? 1.9f : 0.0f);
-                for (int k = 0; k + 1 < m; k++) {
-                    if (!inside((G.rx[k] + G.rx[k + 1]) * 0.5f, (G.rz[k] + G.rz[k + 1]) * 0.5f)) continue;
-                    CarveSeg cs{G.rx[k], G.rz[k], G.ry[k], G.rx[k + 1], G.rz[k + 1], G.ry[k + 1], chw};
-                    if (G.cut) { if (G.gy[k] - G.ry[k] < 0.25f && G.gy[k + 1] - G.ry[k + 1] < 0.25f) continue; }   // Unterfuehrung: nur ausschneiden, tiefe Sohle
-                    else { cs.off = 0.06f; cs.margin = w.klass <= 6 ? 4.5f : 2.5f; cs.fill = mx <= 0.12f; }        // normale Strasse: Gelaende an die Fahrbahn anpassen; Rampen haben eine eigene Boeschung
-                    r.carves.push_back(cs);
+                // Gelaendeanpassungen (CarveSeg) entstehen erst in Schritt (3): erst dort liegen Rampenverschiebung, Fahrbahnversatz und
+                // Keilbreite fest. Frueher wurden sie hier aus der noch unverschobenen Linie erzeugt und lagen bei Rampen neben der Fahrbahn.
+            }
+            if (const char* dump = std::getenv("WR_ROADDUMP")) {   // Diagnose: Strassen im Umkreis des Ursprungs, die vom Gelaende abweichen
+                float R = (float)atof(dump);
+                for (size_t wi = 0; wi < NW; wi++) {
+                    const WayGeo& G = wg[wi];
+                    int m = (int)G.rx.size();
+                    if (m < 2 || G.ry.size() != (size_t)m) continue;
+                    float best = 0, worst = 0; int kb = 0;
+                    bool inR = false;
+                    for (int k = 0; k < m; k++) {
+                        if (std::hypot(G.rx[k], G.rz[k]) < R) inR = true;
+                        float d = G.ry[k] - rawH[off[wi] + k];
+                        if (d > best) { best = d; kb = k; }
+                        worst = std::min(worst, d);
+                    }
+                    if (!inR || (best < 1.5f && worst > -1.5f)) continue;
+                    const WayTmp& w = ways[wi];
+                    logMsg("ROADDUMP chunk %d/%d way %lld '%s' kl=%d br=%d tu=%d under=%d cut=%d layer=%d maxE=%.1f  ueber=%.1f m bei (%.0f,%.0f) k=%d/%d  unter=%.1f  B=%.1f E=%.1f gelaende=%.1f",
+                           cx, cy, (long long)w.id, r.names[w.name].c_str(), w.klass, (int)G.bridge, (int)G.tunnel, (int)w.under, (int)G.cut, w.layer, G.maxE, best,
+                           G.rx[kb], G.rz[kb], kb, m, worst, B[off[wi] + kb], E[off[wi] + kb], rawH[off[wi] + kb]);
                 }
             }
         }
@@ -2224,6 +2746,127 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
             endsAt[w.nodes.front()].push_back(wi);
             endsAt[w.nodes.back()].push_back(wi);
         }
+        // ----- Lage der Fahrbahn zur OSM-Linie: Zusatzspuren auf ihrer echten Seite -----
+        // OSM gibt die Spurzahl je Wegstueck an; vor Kreuzungen zaehlen Abbiegespuren mit (lanes 2 -> 3 -> 2). Frueher wurde symmetrisch
+        // verbreitert: die Mitte jeder Spur verschob sich, auch die der durchgehenden. Jetzt: Linksabbieger kommen links dazu,
+        // Rechtsabbieger rechts (turn:lanes), ohne Angabe innen (links der Fahrtrichtung); placement=* legt die Linie fest.
+        // Die Raender laufen danach je Seite weich auf den Rand der Fortsetzung zu (siehe unten).
+        auto continuation = [&](size_t wi, int64_t node) -> int {   // eindeutige gerade Fortsetzung derselben Strasse am Knoten
+            const WayTmp& w = ways[wi];
+            auto it = endsAt.find(node);
+            if (it == endsAt.end()) return -1;
+            const WayGeo& G = wg[wi];
+            int m = (int)G.rx.size();
+            if (m < 2) return -1;
+            // Richtung vom Knoten in den Weg: Punkt in mindestens 1,5 m Abstand (am Knoten liegen geglaettete Punkte oft fast aufeinander)
+            auto dirFrom = [](const WayGeo& Q, bool start, float& dx, float& dz) {
+                int mq = (int)Q.rx.size();
+                float x0 = start ? Q.rx[0] : Q.rx[mq - 1], z0 = start ? Q.rz[0] : Q.rz[mq - 1];
+                for (int q = 1; q < mq; q++) {
+                    int idx = start ? q : mq - 1 - q;
+                    dx = Q.rx[idx] - x0; dz = Q.rz[idx] - z0;
+                    if (dx * dx + dz * dz > 2.25f || q == mq - 1) return;
+                }
+            };
+            bool atStart = w.nodes.front() == node;
+            float tx = 0, tz = 0;
+            dirFrom(G, atStart, tx, tz);
+            float tn = std::hypot(tx, tz);
+            if (tn < 1e-4f) return -1;
+            tx /= tn; tz /= tn;
+            int best = -1, cnt = 0;
+            float bestDot = 0;
+            for (int oi : it->second) {
+                const WayTmp& o = ways[oi];
+                if (oi == (int)wi || o.klass != w.klass || o.name != w.name || r.names[w.name].empty() || o.oneway != w.oneway || o.ring) continue;
+                const WayGeo& OG = wg[oi];
+                int om = (int)OG.rx.size();
+                if (om < 2) continue;
+                bool oStart = o.nodes.front() == node;
+                float ox = 0, oz = 0;
+                dirFrom(OG, oStart, ox, oz);
+                float ol = std::hypot(ox, oz);
+                if (ol < 1e-4f) continue;
+                ox /= ol; oz /= ol;
+                float dt = tx * ox + tz * oz;
+                if (dt > -0.6f) continue;   // zweigt ab
+                if (best < 0 || dt < bestDot) { best = oi; bestDot = dt; }   // mehrere Kandidaten: die geradeste Fortsetzung
+                cnt++;
+            }
+            return best;
+        };
+        for (size_t wi = 0; wi < ways.size(); wi++) {
+            WayTmp& w = ways[wi];
+            if (w.ring || w.klass > 5 || w.nodes.size() < 2 || w.nodes.size() != w.px.size() || w.lanes < 1) continue;
+            float lw = 2.0f * w.hw / (float)w.lanes;
+            int cb = w.oneway ? 0 : (w.lanesBack > 0 ? w.lanesBack : w.lanes / 2);
+            if (w.oneway) { w.gapL = 0; w.gapR = -1; } else { w.gapL = (float)cb; w.gapR = (float)cb; }
+            if (w.placePos >= 0) { w.cOff = (w.lanes * 0.5f - w.placePos) * lw; continue; }   // Weglinie liegt placePos Spuren vom linken Rand
+            float extraL = 0, extraR = 0;   // zusaetzliche Spuren links/rechts der Weglinie gegenueber der Fortsetzung
+            // eine Fahrtrichtung: e zusaetzliche Spuren vor dem Knoten; Abbiegespuren aus turn:lanes, Rest innen (links der Fahrtrichtung)
+            auto dirExtra = [&](int e, const std::string& turn, bool travelForward, bool& pocket) {
+                if (e <= 0) return;
+                int kl, kr;
+                turnPockets(turn, kl, kr);
+                int eL = std::min(e, kl), eR = std::min(e - eL, kr);
+                eL += e - eL - eR;
+                if (kl + kr > 0) pocket = true;
+                if (travelForward) { extraL += eL; extraR += eR; } else { extraL += eR; extraR += eL; }
+            };
+            if (w.oneway == 1) {
+                int o = continuation(wi, w.nodes.back());
+                if (o >= 0) dirExtra(w.lanes - ways[o].lanes, w.turnF, true, w.pocketF);
+            } else if (w.oneway == -1) {
+                int o = continuation(wi, w.nodes.front());
+                if (o >= 0) dirExtra(w.lanes - ways[o].lanes, w.turnB, false, w.pocketB);
+            } else {
+                auto perDir = [&](const WayTmp& x, int& f, int& bk) { bk = x.lanesBack > 0 ? x.lanesBack : x.lanes / 2; f = x.lanes - bk; };
+                int fW, bW; perDir(w, fW, bW);
+                int o = continuation(wi, w.nodes.back());
+                if (o >= 0) { int fO, bO; perDir(ways[o], fO, bO); dirExtra(fW - fO, w.turnF, true, w.pocketF); }
+                o = continuation(wi, w.nodes.front());
+                if (o >= 0) { int fO, bO; perDir(ways[o], fO, bO); dirExtra(bW - bO, w.turnB, false, w.pocketB); }
+                if ((extraL > 0 || extraR > 0) && w.lanesBack == 0 && bW > 0 && bW < w.lanes) { // Mittellinie fest an die Spuren binden
+                    w.lanesBack = std::min(bW, 7); w.flags = (w.flags & ~(7 << 5)) | (w.lanesBack << 5);
+                    w.gapL = w.gapR = (float)w.lanesBack;
+                }
+            }
+            w.cOff = (extraR - extraL) * lw * 0.5f;
+        }
+        // Hoehen-Override "Boden" (Unterfuehrung) ueber mehrere Wegstuecke: Endknoten -> Wege, und die automatische Hoehe an den Enden
+        // (passt zu den Zufahrten). Frueher nahm jedes Stueck die Gelaendehoehe 6 m hinter seinem Ende - beim ersten Stueck einer
+        // zweiteiligen Unterfuehrung lag das schon auf dem Damm, die Fahrbahn fuehrte als Rampe ueber die Bahn (Wiener Neustadt, Kollonitschgasse).
+        std::unordered_map<int64_t, std::vector<int>> endWays;
+        std::vector<float> autoFront(ways.size(), 0.0f), autoBack(ways.size(), 0.0f);
+        for (size_t wi = 0; wi < ways.size(); wi++) {
+            if (ways[wi].nodes.empty() || wg[wi].rx.size() < 2) continue;
+            endWays[ways[wi].nodes.front()].push_back((int)wi);
+            endWays[ways[wi].nodes.back()].push_back((int)wi);
+            const WayGeo& G = wg[wi];
+            size_t m = G.rx.size();
+            autoFront[wi] = G.ry.size() == m ? G.ry[0] : H(G.rx[0], G.rz[0]);
+            autoBack[wi] = G.ry.size() == m ? G.ry[m - 1] : H(G.rx[m - 1], G.rz[m - 1]);
+        }
+        auto groundOv = [&](int wi) { int hm = 0; float hd = 0; return heightOverride(ways[wi].id, hm, hd) && hm == 1; };
+        // vom Endknoten (atEnd) aus ueber weitere "Boden"-Stuecke: Laenge bis zum aeusseren Portal und automatische Hoehe dort
+        auto groundChain = [&](int wi, bool atEnd, float& len, float& h) {
+            len = 0;
+            int cur = wi;
+            int64_t node = atEnd ? ways[wi].nodes.back() : ways[wi].nodes.front();
+            h = atEnd ? autoBack[wi] : autoFront[wi];
+            for (int step = 0; step < 6; step++) {
+                auto it = endWays.find(node);
+                if (it == endWays.end()) break;
+                int nx = -1;
+                for (int o : it->second) if (o != cur && o != wi && groundOv(o)) { nx = o; break; }
+                if (nx < 0) break;
+                len += wg[nx].rd.back();
+                bool fromFront = ways[nx].nodes.front() == node;
+                node = fromFront ? ways[nx].nodes.back() : ways[nx].nodes.front();
+                h = fromFront ? autoBack[nx] : autoFront[nx];
+                cur = nx;
+            }
+        };
         for (size_t wi = 0; wi < ways.size(); wi++) { // (3) Segmente, Fahrbahn-/Gehsteignetze, Bauwerke, Schilder
             const WayTmp& w = ways[wi];
             WayGeo& G = wg[wi];
@@ -2235,16 +2878,18 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
             const std::vector<float>& rd = G.rd;
             std::vector<float>& ry = G.ry;      // Fahrbahnhoehe, leer = folgt dem Gelaende
             int sn = (int)sx.size(), m = (int)rx.size();
+            bool hOverride = false;
             {   // Hoehen-Override aus dem Studio (Taste 5) ersetzt die automatische Hoehenfuehrung
                 int hm = 0; float hd = 0;
                 if (m >= 2 && heightOverride(w.id, hm, hd) && hm != 0) {
+                    hOverride = true;
                     ry.resize(m);
-                    if (hm == 1) { // Boden: Rampe zwischen den Hoehen kurz vor Anfang und kurz hinter Ende (Unterfuehrungen)
-                        float d0x = rx[1] - rx[0], d0z = rz[1] - rz[0], l0 = std::max(0.01f, std::hypot(d0x, d0z));
-                        float d1x = rx[m - 1] - rx[m - 2], d1z = rz[m - 1] - rz[m - 2], l1 = std::max(0.01f, std::hypot(d1x, d1z));
-                        float hA = H(rx[0] - d0x / l0 * 6.0f, rz[0] - d0z / l0 * 6.0f), hB = H(rx[m - 1] + d1x / l1 * 6.0f, rz[m - 1] + d1z / l1 * 6.0f);
-                        float tot = std::max(0.01f, rd[m - 1]);
-                        for (int k = 0; k < m; k++) ry[k] = hA + (hB - hA) * (rd[k] / tot);
+                    if (hm == 1) { // Boden: gerade Rampe zwischen den beiden aeusseren Portalen (Hoehe der Zufahrten), auch ueber mehrere Stuecke
+                        float lenA, lenB, hA, hB;
+                        groundChain((int)wi, false, lenA, hA);
+                        groundChain((int)wi, true, lenB, hB);
+                        float tot = std::max(0.01f, lenA + rd[m - 1] + lenB);
+                        for (int k = 0; k < m; k++) ry[k] = hA + (hB - hA) * ((lenA + rd[k]) / tot);
                     } else for (int k = 0; k < m; k++) ry[k] = H(rx[k], rz[k]) + hd;
                     G.raised = true;
                     float chw = w.hw + ((w.flags & 8) ? 1.9f : 0.0f);
@@ -2259,19 +2904,15 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                 float t = (dd - rd[lo]) / std::max(1e-4f, rd[hi] - rd[lo]);
                 return ry[lo] + (ry[hi] - ry[lo]) * clampv(t, 0.0f, 1.0f);
             };
+            std::vector<std::pair<size_t, int>> segIdx;   // (Index in r.segs, Abschnitt i): Versatz/Breite werden nach den Keilen eingetragen
             for (int i = 0; i + 1 < sn; i++) {
                 if (!inside((sx[i] + sx[i + 1]) * 0.5f, (sz[i] + sz[i + 1]) * 0.5f)) continue;
+                segIdx.push_back({r.segs.size(), i});
                 RoadSeg sg{sx[i], sz[i], sx[i + 1], sz[i + 1], w.hw, w.maxspeed, (int8_t)w.oneway, (uint8_t)w.klass, (uint8_t)w.lanes, (uint8_t)(w.flags & 1), w.name, (uint8_t)(w.ring ? w.ringOuter : 0), w.id};
                 if (!ry.empty()) { sg.ya = yAtDist(G.cumS[i]); sg.yb = yAtDist(G.cumS[i + 1]); }
                 r.segs.push_back(sg);
             }
             bool hasSw = (w.flags & 8) != 0;
-            if (!ry.empty()) { // Fahrflaeche fuer die Physik (Bruecke, Tunnel, Rampe)
-                RoadPatch pt;
-                pt.px = rx; pt.pz = rz; pt.py = ry; pt.hw = w.hw + (hasSw ? 1.9f : 0.0f);
-                for (int k = 0; k < m; k++) { pt.x0 = std::min(pt.x0, rx[k]); pt.x1 = std::max(pt.x1, rx[k]); pt.z0 = std::min(pt.z0, rz[k]); pt.z1 = std::max(pt.z1, rz[k]); }
-                r.patches.push_back(std::move(pt));
-            }
             if ((int)w.nodes.size() == n) for (int i = 0; i < n; i++) if (junction[w.nodes[i]] >= 3 && !w.ring && w.klass > 1) {   // Autobahn-/Schnellstrassenknoten bekommen keine runde Asphaltscheibe (Rampen werden getrennt gefuehrt)
                 JN& jn = jmap[w.nodes[i]]; jn.x = w.px[i]; jn.z = w.pz[i]; jn.hw = std::max(jn.hw, w.hw);
                 if (!ry.empty()) { float bd = 1e18f; for (int k = 0; k < m; k++) { float dd = (rx[k] - jn.x) * (rx[k] - jn.x) + (rz[k] - jn.z) * (rz[k] - jn.z); if (dd < bd) { bd = dd; jn.y = ry[k]; } } }
@@ -2279,43 +2920,98 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
             float hwq = std::min(255.0f, w.hw * 10.0f) / 10.0f;
             // Spurverengung/-erweiterung: der breitere Abschnitt einer Strasse verjuengt sich zum Knoten hin auf die Breite der Fortsetzung
             // (Keil mit weichem Verlauf, 28 m innerorts, 50 m, 90 m auf Schnellstrassen) statt eines Sprungs an der Wegegrenze
-            std::vector<float> hwv(m, hwq), lnv(m, (float)w.lanes);   // lnv: Spurzahl je Stuetzpunkt (kommt im Keil stetig herunter)
-            if ((int)G.wedge.size() == m) for (int k = 0; k < m; k++) hwv[k] = std::min(hwv[k], std::min(255.0f, G.wedge[k] * 10.0f) / 10.0f);   // Rampenkeil
+            // Raender je Seite: links Lv, rechts Rv (Abstand von der Weglinie). Am Knoten laeuft jeder Rand weich auf den Rand der
+            // Fortsetzung zu (Keil 28 m innerorts, 50 m, 90 m auf Schnellstrassen); dort treffen sich beide Wege genau. Eine Abbiegespur
+            // laeuft nur am Anfang ein und reicht bis zur Haltelinie. Die durchgehenden Spuren behalten so ihre seitliche Lage.
+            const float Lb = hwq - w.cOff, Rb = hwq + w.cOff;
+            std::vector<float> Lv(m, Lb), Rv(m, Rb), hwv(m, hwq), lnv(m, (float)w.lanes), cv(m, w.cOff), gv(m, -1.0f);
             if (!w.ring && (int)w.nodes.size() == n && w.klass <= 5 && m >= 2) {
                 float Lw = rd[m - 1], taperLen = w.klass <= 1 ? 90.0f : (w.klass <= 3 ? 50.0f : 28.0f);
                 for (int side = 0; side < 2; side++) {
                     int64_t node = side == 0 ? w.nodes.front() : w.nodes.back();
-                    auto it = endsAt.find(node);
-                    if (it == endsAt.end()) continue;
-                    float tx = side == 0 ? rx[1] - rx[0] : rx[m - 2] - rx[m - 1], tz = side == 0 ? rz[1] - rz[0] : rz[m - 2] - rz[m - 1];
-                    float tn = std::hypot(tx, tz);
-                    if (tn < 1e-4f) continue;
-                    tx /= tn; tz /= tn;
-                    float bestHw = -1; int bestLanes = w.lanes;
-                    for (int oi : it->second) {
-                        const WayTmp& o = ways[oi];
-                        if (oi == (int)wi || o.klass != w.klass || o.name != w.name || r.names[w.name].empty() || o.oneway != w.oneway || o.ring) continue;
-                        const WayGeo& OG = wg[oi];
-                        int om = (int)OG.rx.size();
-                        if (om < 2) continue;
-                        bool oStart = o.nodes.front() == node;
-                        float ox = oStart ? OG.rx[1] - OG.rx[0] : OG.rx[om - 2] - OG.rx[om - 1], oz = oStart ? OG.rz[1] - OG.rz[0] : OG.rz[om - 2] - OG.rz[om - 1];
-                        float ol = std::hypot(ox, oz);
-                        if (ol < 1e-4f) continue;
-                        ox /= ol; oz /= ol;
-                        if (tx * ox + tz * oz > -0.6f) continue;   // laeuft nicht weiter, sondern zweigt ab
-                        if (bestHw < 0 || o.hw < bestHw) { bestHw = o.hw; bestLanes = o.lanes; }
-                    }
-                    if (bestHw < 0 || bestHw >= w.hw - 0.3f) continue;   // nur der breitere Abschnitt verjuengt sich
-                    // Keil lang und weich: Laenge nach Strassenklasse, nur bei sehr kurzen Abschnitten begrenzt (frueher 45 % -> harter Knick)
-                    float len = std::min(taperLen * 1.5f, Lw * 0.85f);
+                    if (((side == 1 && w.pocketF) || (side == 0 && w.pocketB)) && junction[node] >= 3) continue;   // Abbiegespur bis zur Kreuzung (Haltelinie)
+                    int oi = continuation(wi, node);
+                    if (oi < 0) continue;
+                    const WayTmp& o = ways[oi];
+                    float oL = o.hw - o.cOff, oR = o.hw + o.cOff;
+                    bool same = (side == 1) == (o.nodes.front() == node);   // gleiche Laufrichtung
+                    float nL = same ? oL : oR, nR = same ? oR : oL;
+                    float tL = std::min(Lb, nL), tR = std::min(Rb, nR);
+                    if (Lb - tL < 0.05f && Rb - tR < 0.05f) continue;    // dieser Weg ist hier nicht breiter
+                    bool pocketEntry = (side == 0 && w.pocketF) || (side == 1 && w.pocketB);
+                    float len = pocketEntry ? std::min(taperLen, Lw * 0.6f) : std::min(taperLen * 1.5f, Lw * 0.85f);
                     for (int k = 0; k < m; k++) {
                         float s = side == 0 ? rd[k] : Lw - rd[k];
                         if (s >= len) continue;
                         float u = s / len, sm = u * u * (3 - 2 * u);
-                        hwv[k] = std::min(hwv[k], std::min(255.0f, (bestHw + (w.hw - bestHw) * sm) * 10.0f) / 10.0f);
-                        lnv[k] = std::min(lnv[k], (float)bestLanes + (float)(w.lanes - bestLanes) * sm);   // Spurzahl sinkt stetig: die Spurbreite bleibt gleich
+                        Lv[k] = std::min(Lv[k], tL + (Lb - tL) * sm);
+                        Rv[k] = std::min(Rv[k], tR + (Rb - tR) * sm);
                     }
+                }
+            }
+            {
+                float lw = 2.0f * hwq / std::max(1, w.lanes);
+                for (int k = 0; k < m; k++) {
+                    if ((int)G.wedge.size() == m) { float half = (Lv[k] + Rv[k]) * 0.5f, wd = G.wedge[k]; if (wd < half) { Lv[k] -= half - wd; Rv[k] -= half - wd; } }   // Rampenkeil
+                    hwv[k] = std::min(255.0f, (Lv[k] + Rv[k]) * 5.0f) / 10.0f;
+                    cv[k] = (Rv[k] - Lv[k]) * 0.5f;
+                    float lost = (Lb - Lv[k]) + (Rb - Rv[k]);
+                    lnv[k] = std::max(1.0f, (float)w.lanes - lost / std::max(0.5f, lw));   // Spurzahl sinkt stetig: die Spurbreite bleibt gleich
+                    if (Lb - Lv[k] > 0.02f) gv[k] = w.gapL; else if (Rb - Rv[k] > 0.02f) gv[k] = w.gapR;
+                }
+            }
+            for (const auto& si : segIdx) { // Physik/KI: Versatz und Breite an den Abschnittsenden
+                RoadSeg& sg = r.segs[si.first];
+                auto at = [&](const std::vector<float>& arr, float dd) {
+                    int lo = 0, hi = m - 1;
+                    while (hi - lo > 1) { int mid = (lo + hi) / 2; if (rd[mid] <= dd) lo = mid; else hi = mid; }
+                    float t = clampv((dd - rd[lo]) / std::max(1e-4f, rd[hi] - rd[lo]), 0.0f, 1.0f);
+                    return arr[lo] + (arr[hi] - arr[lo]) * t;
+                };
+                float d0 = G.cumS[si.second], d1 = G.cumS[si.second + 1];
+                sg.offA = at(cv, d0); sg.offB = at(cv, d1); sg.hwA = at(hwv, d0); sg.hwB = at(hwv, d1);
+            }
+            const float swW = hasSw ? 1.9f : 0.0f;
+            if (!ry.empty() && m >= 2) { // Fahrflaeche fuer die Physik: genau das gezeichnete Band (Mitte cv neben der Linie, Halbbreite hwv + Gehsteig)
+                RoadPatch pt;
+                pt.px = rx; pt.pz = rz; pt.py = ry; pt.pc = cv;
+                pt.ph.resize(m);
+                pt.hw = 0;
+                for (int k = 0; k < m; k++) {
+                    pt.ph[k] = hwv[k] + swW;
+                    pt.hw = std::max(pt.hw, std::fabs(cv[k]) + pt.ph[k]);
+                    pt.x0 = std::min(pt.x0, rx[k]); pt.x1 = std::max(pt.x1, rx[k]); pt.z0 = std::min(pt.z0, rz[k]); pt.z1 = std::max(pt.z1, rz[k]);
+                }
+                r.patches.push_back(std::move(pt));
+            }
+            // Gelaendeanpassung an die Fahrbahn (Sohle + Boeschung). Erst hier: Rampen sind verschoben, Versatz und Keil stehen fest,
+            // die Sohle liegt also genau unter dem gezeichneten Band. Mit Hoehen-Override schneidet der Override-Block oben selbst aus.
+            if (const char* wd = std::getenv("WR_WAYDBG")) if (atoll(wd) == w.id) {
+                logMsg("WAYDBG carve: bridge=%d tunnel=%d hOv=%d m=%d ry=%d cut=%d", (int)G.bridge, (int)G.tunnel, (int)hOverride, m, (int)ry.size(), (int)G.cut);
+                for (int k = 0; k < m && k < (int)ry.size(); k++) logMsg("WAYDBG   k=%d ry=%.2f gy=%.2f H=%.2f inside=%d", k, ry[k], G.cut ? G.gy[k] : 0.0f, H(rx[k], rz[k]), (int)inside(rx[k], rz[k]));
+            }
+            if ((G.bridge || hOverride) && !G.tunnel && m >= 2 && ry.size() == (size_t)m) { // Bruecke/Override: nur die harte Regel
+                for (int k = 0; k + 1 < m; k++) {
+                    if (!inside((rx[k] + rx[k + 1]) * 0.5f, (rz[k] + rz[k + 1]) * 0.5f)) continue;
+                    float tx = rx[k + 1] - rx[k], tz = rz[k + 1] - rz[k], tl = std::hypot(tx, tz);
+                    float nx = tl > 1e-4f ? -tz / tl : 0.0f, nz = tl > 1e-4f ? tx / tl : 0.0f;
+                    CarveSeg cs{rx[k] + nx * cv[k], rz[k] + nz * cv[k], ry[k], rx[k + 1] + nx * cv[k + 1], rz[k + 1] + nz * cv[k + 1], ry[k + 1], std::max(hwv[k], hwv[k + 1]) + swW};
+                    cs.clampOnly = true; cs.off = 0.06f; cs.margin = 0;
+                    r.carves.push_back(cs);
+                }
+            }
+            if (!G.bridge && !G.tunnel && !hOverride && m >= 2 && !ry.empty()) {
+                for (int k = 0; k + 1 < m; k++) {
+                    if (!inside((rx[k] + rx[k + 1]) * 0.5f, (rz[k] + rz[k + 1]) * 0.5f)) continue;
+                    // Unterfuehrung: ausschneiden nur, wo das Gelaende darueber liegt; sonst nur die harte Regel (Netzdreiecke nicht ueber der Fahrbahn)
+                    bool clampOnly = G.cut && G.gy[k] - ry[k] < 0.25f && G.gy[k + 1] - ry[k + 1] < 0.25f;
+                    float tx = rx[k + 1] - rx[k], tz = rz[k + 1] - rz[k], tl = std::hypot(tx, tz);
+                    float nx = tl > 1e-4f ? -tz / tl : 0.0f, nz = tl > 1e-4f ? tx / tl : 0.0f;   // rechte Normale (wie ribbon)
+                    CarveSeg cs{rx[k] + nx * cv[k], rz[k] + nz * cv[k], ry[k], rx[k + 1] + nx * cv[k + 1], rz[k + 1] + nz * cv[k + 1], ry[k + 1],
+                                std::max(hwv[k], hwv[k + 1]) + swW};
+                    if (!G.cut) { cs.off = 0.06f; cs.margin = w.klass <= 6 ? 4.5f : 2.5f; cs.fill = G.maxE <= 0.12f; }   // normale Strasse: anpassen; Rampen haben eine eigene Boeschung
+                    if (clampOnly) { cs.clampOnly = true; cs.off = 0.06f; cs.margin = 0; }
+                    r.carves.push_back(cs);
                 }
             }
             auto ribbon = [&](float half, int flags, std::vector<Vertex>& dst) {
@@ -2337,13 +3033,14 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                     mx /= l; mz /= l;
                     float ch = std::max(0.6f, mx * n0x + mz * n0z); // Gehrung: Breite bleibt in Kurven gleich
                     float hk = half + (hwv[k] - hwq);   // Breite an diesem Punkt (Keil bei Spurwechsel)
-                    float x = rx[k] + mx * hk * side / ch, z = rz[k] + mz * hk * side / ch;
+                    float lo = cv[k] + hk * side;       // Fahrbahnmitte kann neben der Weglinie liegen (Abbiegespur, placement)
+                    float x = rx[k] + mx * lo / ch, z = rz[k] + mz * lo / ch;
                     // Bruecke/Tunnel: ebene Fahrbahn exakt auf Projekthoehe; Rampe/Damm: nie unter dem Gelaende (Haenge)
                     // Auf dem Boden: nie unter dem Gelaende der Fahrbahnmitte, sonst schaut ein Hoecker durch den Asphalt
                     float yy = ry.empty() ? std::max(H(x, z), H(rx[k], rz[k])) : ry[k];   // quer eben (wie echte Fahrbahnen); das Gelaende wird angepasst
                     Color ck = col;
                     ck.a = (uint8_t)std::min(255.0f, hwv[k] * 10.0f);
-                    o = {{x, yy + 0.03f, z}, {lnv[k], 1, 0}, {hk * side, rd[k]}, ck};   // Normale.x = Spurzahl (Shader)
+                    o = {{x, yy + 0.03f, z}, {lnv[k], 1, gv[k]}, {hk * side, rd[k]}, ck};   // Normale.x = Spurzahl, .z = Einfuegestelle einer Teilspur (Shader)
                 };
                 for (int k = 0; k + 1 < m; k++) {
                     if (!inside((rx[k] + rx[k + 1]) * 0.5f, (rz[k] + rz[k + 1]) * 0.5f)) continue;
@@ -2544,7 +3241,8 @@ w.rbt = klass <= 6 && tagOf(e, "junction") == "roundabout";
                             if (!thru && !lf && !rt) continue;
                             int idx = fwdDir ? first + j : (nl - 1 - j);
                             if (idx < 0 || idx >= w.lanes) continue;
-                            float lat = -w.hw + ((float)idx + 0.5f) * lw, cxp = px + nx * lat, czp = pz + nz * lat;
+                            float lwl = 2.0f * hwv[kk] / std::max(1.0f, lnv[kk]);
+                            float lat = cv[kk] - hwv[kk] + ((float)idx + 0.5f) * lwl, cxp = px + nx * lat, czp = pz + nz * lat;
                             float yb = ry.empty() ? H(cxp, czp) : ry[kk];
                             arrowGlyph(asphV, cxp, czp, yb + 0.045f, fx, fz, thru, lf, rt, sc);
                         }
@@ -3124,6 +3822,66 @@ int World::pendingJobs() const {
     return n;
 }
 
+// Darf ein Bereich (Mercator) jetzt seinen Datenstand wechseln? Nie unter dem Auto; sonst wenn weit weg (> 900 m) oder ausser Sicht (> 220 m).
+bool World::canSwap(double mx0, double my0, double mx1, double my1) const {
+    if (d->nearOK) return true;
+    float x0 = (float)((mx0 - g.mx0) * g.S), x1 = (float)((mx1 - g.mx0) * g.S), z0 = (float)((my0 - g.my0) * g.S), z1 = (float)((my1 - g.my0) * g.S);
+    Vec3 p = d->carP;
+    float dx = std::max(0.0f, std::max(x0 - p.x, p.x - x1)), dz = std::max(0.0f, std::max(z0 - p.z, p.z - z1)), dist = std::hypot(dx, dz);
+    if (dist > 900.0f) return true;
+    if (dist < 220.0f) return false;
+    if (!d->haveView) return false;
+    Frustum fr(d->view);
+    return !fr.sees({x0, -2000.0f, z0}, {x1, 9000.0f, z1});
+}
+// hoechster Datenstand, der fuer diesen Bereich verlangt wird (0 = keine feinen Hoehen dazugekommen)
+int World::needVer(double mx0, double my0, double mx1, double my1) const {
+    int v = 0;
+    for (const Impl::Dirty& r : d->dirty) if (r.mx0 < mx1 && r.mx1 > mx0 && r.my0 < my1 && r.my1 > my0) v = std::max(v, r.ver);
+    return v;
+}
+void World::setView(const Mat4& vp, bool driving) { d->view = vp; d->haveView = true; d->nearOK = !driving; }
+int World::swapVersion() const { return d->swapVer; }
+void World::forSwappedSince(int ver, const std::function<void(float, float, float, float)>& fn) const {
+    int n = (int)d->swapped.size(), from = std::max(0, n - (d->swapVer - ver));
+    for (int i = from; i < n; i++) fn(d->swapped[i][0], d->swapped[i][1], d->swapped[i][2], d->swapped[i][3]);
+}
+// Feine Hoehen (Zoom 14): im Umkreis von 1,5 km um das Auto an Haengen laden, fertige Kacheln aktivieren (nie unter dem Auto)
+void World::updateFineElev(double mx, double my, double now) {
+    Impl& D = *d;
+    (void)now;
+    const double R = 1500.0 / g.S;   // 1,5 km in Mercator
+    int tx0 = (int)std::floor((mx - R) * 16384.0), tx1 = (int)std::floor((mx + R) * 16384.0), ty0 = (int)std::floor((my - R) * 16384.0), ty1 = (int)std::floor((my + R) * 16384.0);
+    for (int ty = ty0; ty <= ty1; ty++)
+        for (int tx = tx0; tx <= tx1; tx++) {
+            uint32_t key = k14(tx, ty);
+            auto fl = D.flat14.find(key);
+            if (fl == D.flat14.end() || fl->second < 0) {
+                int f = D.elev.flat14(tx, ty);
+                if (f < 0) { D.elev.get(tx >> 2, ty >> 2, false); continue; }   // Zoom-12-Daten noch nicht da
+                D.flat14[key] = f;
+                if (f) continue;
+            } else if (fl->second == 1) continue;
+            int st;
+            { std::lock_guard<std::mutex> lk(D.req14M); st = D.req14[key]; }
+            if (st == 0) {
+                { std::lock_guard<std::mutex> lk(D.req14M); D.req14[key] = 1; }
+                Impl* dp = d;
+                D.tilePool.push([dp, tx, ty, key] { dp->elev.load14(tx, ty); std::lock_guard<std::mutex> lk(dp->req14M); dp->req14[key] = 2; });
+                continue;
+            }
+            if (st != 2 || D.elev.isActive(key) || !D.elev.loaded14(key)) continue;
+            // aktivieren: veraendert die Hoehen in der Kachel und im Ueberblendrand der Nachbarn
+            double fm = FADE / 4194304.0;
+            double bx0 = tx / 16384.0 - fm, by0 = ty / 16384.0 - fm, bx1 = (tx + 1) / 16384.0 + fm, by1 = (ty + 1) / 16384.0 + fm;
+            float x0 = (float)((bx0 - g.mx0) * g.S), x1 = (float)((bx1 - g.mx0) * g.S), z0 = (float)((by0 - g.my0) * g.S), z1 = (float)((by1 - g.my0) * g.S);
+            float ddx = std::max(0.0f, std::max(x0 - D.carP.x, D.carP.x - x1)), ddz = std::max(0.0f, std::max(z0 - D.carP.z, D.carP.z - z1));
+            if (!D.nearOK && std::hypot(ddx, ddz) < 250.0f) continue;   // nie unter dem fahrenden Auto
+            D.elev.activate(key);
+            D.dirty.push_back({bx0, by0, bx1, by1, D.elev.actVer.load()});
+            logMsg("Feine Hoehen (Zoom 14) aktiv: %d/%d (Stand %d)", tx, ty, D.elev.actVer.load());
+        }
+}
 void World::update(Vec3 p, double now) {
     Impl& D = *d;
     if (D.originTime < 0) D.originTime = now;
@@ -3151,14 +3909,35 @@ void World::update(Vec3 p, double now) {
             D.landVer++;
         }
     }
+    D.carP = p;
+    // ---- feine Hoehen: zurueckgehaltene Neubauten tauschen, sobald ausser Sicht ----
+    for (size_t i = 0; i < D.heldTiles.size();) {
+        TileRes& r = D.heldTiles[i];
+        double n = (double)(1 << r.z);
+        if (r.gen != g.gen) { D.heldTiles.erase(D.heldTiles.begin() + i); continue; }
+        if (canSwap(r.x / n, r.y / n, (r.x + 1) / n, (r.y + 1) / n)) { tr.push_back(std::move(r)); D.heldTiles.erase(D.heldTiles.begin() + i); } else i++;
+    }
+    for (size_t i = 0; i < D.heldChunks.size();) {
+        ChunkRes& r = D.heldChunks[i];
+        if (r.gen != g.gen) { D.heldChunks.erase(D.heldChunks.begin() + i); continue; }
+        if (canSwap(r.cx / 16384.0, r.cy / 16384.0, (r.cx + 1) / 16384.0, (r.cy + 1) / 16384.0)) { cr.push_back(std::move(r)); D.heldChunks.erase(D.heldChunks.begin() + i); } else i++;
+    }
     for (TileRes& r : tr) {
         if (r.gen != g.gen) continue;
         uint64_t k = tkey(r.z, r.x, r.y);
         if (!r.ok) { D.requested[k] = now + 10; continue; }
+        {   // Neubau einer sichtbaren Kachel (neuer Datenstand): erst tauschen, wenn ausser Sicht (nie unter dem Auto)
+            auto ex = D.tiles.find(k);
+            double n = (double)(1 << r.z);
+            if (ex != D.tiles.end() && ex->second.tex && r.z > 12 && r.elevVer != ex->second.elevVer && !canSwap(r.x / n, r.y / n, (r.x + 1) / n, (r.y + 1) / n)) {
+                D.heldTiles.push_back(std::move(r));
+                continue;
+            }
+        }
         D.requested.erase(k);
         Tile& t = D.tiles[k];
         if (t.tex) { glDeleteTextures(1, &t.tex); t.tex = 0; t.mesh.destroy(); }   // Neubau (Einschnitt): alte Fassung ersetzen
-        t.z = r.z; t.x = r.x; t.y = r.y; t.touched = now;
+        t.z = r.z; t.x = r.x; t.y = r.y; t.touched = now; t.elevVer = r.elevVer;
         t.mesh.create(r.v.data(), (int)r.v.size());
         t.lo = {1e9f, 1e9f, 1e9f}; t.hi = {-1e9f, -1e9f, -1e9f};
         for (const Vertex& q : r.v) { t.lo = {std::min(t.lo.x, q.p[0]), std::min(t.lo.y, q.p[1]), std::min(t.lo.z, q.p[2])}; t.hi = {std::max(t.hi.x, q.p[0]), std::max(t.hi.y, q.p[1]), std::max(t.hi.z, q.p[2])}; }
@@ -3168,9 +3947,27 @@ void World::update(Vec3 p, double now) {
     for (ChunkRes& r : cr) {
         if (r.gen != g.gen) continue;
         uint64_t k = tkey(14, r.cx, r.cy);
+        bool rebuild = D.chunkRebuild.count(k) > 0;
+        if (rebuild && D.chunks.count(k)) {
+            if (!r.ok) { D.chunkRebuild.erase(k); continue; }   // Neubau fehlgeschlagen: alte Fassung behalten
+            if (!canSwap(r.cx / 16384.0, r.cy / 16384.0, (r.cx + 1) / 16384.0, (r.cy + 1) / 16384.0)) { D.heldChunks.push_back(std::move(r)); continue; }
+        }
+        D.chunkRebuild.erase(k);
         if (!r.ok) { D.chunkReq[k] = now + 30; logMsg("OSM-Kachel %d/%d nicht ladbar", r.cx, r.cy); }
         else D.chunkReq.erase(k);
         Chunk& c = D.chunks[k];
+        if (rebuild) { // ausgetauscht: Gelaendekacheln dieses Bereichs mit demselben Stand neu bauen, Wald neu setzen
+            for (int L = 1; L <= 2; L++) {
+                int zz = D.zoom[L], sh = zz - 14;
+                // eine Kachel mehr nach links/oben: deren rechte/untere Randpunkte gehoeren zu diesem Chunk
+                for (int ty = (r.cy << sh) - 1; ty < (r.cy + 1) << sh; ty++)
+                    for (int tx = (r.cx << sh) - 1; tx < (r.cx + 1) << sh; tx++) if (D.tiles.count(tkey(zz, tx, ty))) D.rebuildTiles[tkey(zz, tx, ty)] = true;
+            }
+            D.swapped.push_back({r.x0, r.z0, r.x1, r.z1});
+            D.swapVer++;
+            logMsg("Kachel %d/%d mit feinen Hoehen neu gebaut (Stand %d)", r.cx, r.cy, r.es.ver);
+        }
+        c.es = r.es;
         D.version++;
         c.ok = r.ok; c.touched = now;
         c.x0 = r.x0; c.x1 = r.x1; c.z0 = r.z0; c.z1 = r.z1;
@@ -3200,6 +3997,7 @@ void World::update(Vec3 p, double now) {
     }
 
     double mx = g.mx0 + p.x / g.S, my = g.my0 + p.z / g.S;
+    updateFineElev(mx, my, now);
     struct Want { int z, x, y; float dist; };
     std::vector<Want> want;
     for (int L = 2; L >= 0; L--) {
@@ -3214,6 +4012,13 @@ void World::update(Vec3 p, double now) {
                 auto it = D.tiles.find(k);
                 if (it != D.tiles.end()) {
                     it->second.touched = now;
+                    {
+                        double bx0 = x / n, by0 = y / n, bx1 = (x + 1) / n, by1 = (y + 1) / n;
+                        // Kacheln in einem geladenen Chunk folgen dessen Stand (Neubau, wenn der Chunk getauscht wurde); sonst dem neuesten
+                        auto ch = z >= 14 ? D.chunks.find(tkey(14, x >> (z - 14), y >> (z - 14))) : D.chunks.end();
+                        bool stale = ch != D.chunks.end() && ch->second.es.act ? it->second.elevVer != ch->second.es.ver : needVer(bx0, by0, bx1, by1) > it->second.elevVer;
+                        if (stale && (z == 12 || canSwap(bx0, by0, bx1, by1))) D.rebuildTiles[k] = true;
+                    }
                     auto rb = D.rebuildTiles.find(k);
                     if (rb == D.rebuildTiles.end()) continue;
                     auto rq0 = D.requested.find(k);
@@ -3234,7 +4039,15 @@ void World::update(Vec3 p, double now) {
         GeoRef gg = g;
         Impl* dp = d;
         int z = w.z, x = w.x, y = w.y;
-        D.tilePool.push([dp, gg, z, x, y] { buildTile(dp, gg, z, x, y); });
+        SnapList snaps;   // Staende des eigenen Chunks und der Nachbarn rechts/unten (Eckpunkte am rechten/unteren Rand gehoeren dorthin)
+        if (z >= 14) {
+            int ccx = x >> (z - 14), ccy = y >> (z - 14);
+            for (int q = 0; q < 4; q++) {
+                auto ch = D.chunks.find(tkey(14, ccx + (q & 1), ccy + (q >> 1)));
+                if (ch != D.chunks.end() && ch->second.es.act) snaps.push_back({k14(ccx + (q & 1), ccy + (q >> 1)), ch->second.es});
+            }
+        }
+        D.tilePool.push([dp, gg, z, x, y, snaps = std::move(snaps)] { buildTile(dp, gg, z, x, y, snaps); });
     }
     for (auto it = D.tiles.begin(); it != D.tiles.end();) {
         if (it->second.touched < now - 15) {
@@ -3252,8 +4065,29 @@ void World::update(Vec3 p, double now) {
                 auto it = D.chunks.find(k);
                 auto rq = D.chunkReq.find(k);
                 bool retry = rq != D.chunkReq.end() && rq->second != 0 && now >= rq->second;
-                if (it != D.chunks.end()) { it->second.touched = now; if (!retry) continue; }
+                if (it != D.chunks.end()) {
+                    it->second.touched = now;
+                    // neuer Datenstand im Bereich: komplett neu bauen, sobald ausser Sicht (Tausch ebenfalls erst ausser Sicht)
+                    double bx0 = (ccx + dx) / 16384.0, by0 = (ccy + dy) / 16384.0, bx1 = bx0 + 1 / 16384.0, by1 = by0 + 1 / 16384.0;
+                    if (!D.chunkRebuild.count(k) && needVer(bx0, by0, bx1, by1) > it->second.es.ver && canSwap(bx0, by0, bx1, by1)) {
+                        D.chunkRebuild[k] = true;
+                        GeoRef gg = g; Impl* dp = d; int x = ccx + dx, y = ccy + dy;
+                        D.osmPool.push([dp, gg, x, y] { buildChunk(dp, gg, x, y); });
+                    }
+                    if (!retry) continue;
+                }
                 if (rq != D.chunkReq.end() && !retry) continue;
+                {   // Erstaufbau: kurz auf die feinen Hoehen dieser Kachel warten (hoechstens 10 s), damit nicht gleich neu gebaut werden muss
+                    uint32_t key = k14(ccx + dx, ccy + dy);
+                    auto fl = D.flat14.find(key);
+                    int st14 = 0;
+                    { std::lock_guard<std::mutex> lk(D.req14M); auto q = D.req14.find(key); if (q != D.req14.end()) st14 = q->second; }
+                    bool settled = fl != D.flat14.end() && (fl->second == 1 || d->elev.isActive(key) || (st14 == 2 && !d->elev.loaded14(key)));
+                    auto wt = D.chunkWait.find(k);
+                    if (wt == D.chunkWait.end()) wt = D.chunkWait.emplace(k, now).first;
+                    if (!settled && now - wt->second < 10.0) continue;
+                    D.chunkWait.erase(wt);
+                }
                 D.chunkReq[k] = 0;
                 GeoRef gg = g;
                 Impl* dp = d;
@@ -3276,30 +4110,52 @@ bool World::ready(Vec3 p, double now) {
     if (d->originTime >= 0 && now - d->originTime > 45) return true;
     double n = (double)(1 << d->zoom[2]);
     if (!d->tiles.count(tkey(d->zoom[2], (int)std::floor(mx * n), (int)std::floor(my * n)))) return false;
-    return d->chunks.count(tkey(14, (int)std::floor(mx * 16384.0), (int)std::floor(my * 16384.0))) > 0;
+    auto it = d->chunks.find(tkey(14, (int)std::floor(mx * 16384.0), (int)std::floor(my * 16384.0)));
+    if (it == d->chunks.end()) return false;
+    // vor dem Losfahren: feine Hoehen am Startort aktiv und eingebaut (danach wird unter dem Auto nichts mehr getauscht)
+    int cx = (int)std::floor(mx * 16384.0), cy = (int)std::floor(my * 16384.0);
+    uint32_t key = k14(cx, cy);
+    auto fl = d->flat14.find(key);
+    if (fl == d->flat14.end()) return false;
+    if (fl->second == 0) {
+        int st;
+        { std::lock_guard<std::mutex> lk(d->req14M); st = d->req14[key]; }
+        if (st != 2) return false;
+        if (d->elev.loaded14(key) && !d->elev.isActive(key)) return false;
+    }
+    if (needVer(cx / 16384.0, cy / 16384.0, (cx + 1) / 16384.0, (cy + 1) / 16384.0) > it->second.es.ver) return false;
+    return true;
 }
 
 // Gelaendehoehe wie gezeichnet: Dreiecksnetz mit 1/4 Hoehenpixel, Eckpunkte an die Fahrbahnen angepasst (genau wie buildTile)
 bool World::height(float x, float z, float& h) {
-    double gx = (g.mx0 + x / g.S) * 4194304.0, gy = (g.my0 + z / g.S) * 4194304.0;
+    double mxx = g.mx0 + x / g.S, myy = g.my0 + z / g.S;
+    // Physik nutzt denselben Datenstand wie der Chunk, in dem die Stelle liegt (Strassen und Gelaendenetz passen dann zusammen)
+    // Je Eckpunkt der Stand des Chunks, dem der Eckpunkt gehoert (nicht der des Abfragepunkts): an Chunkgrenzen mit verschiedenen
+    // Staenden sah sonst jede Seite andere Hoehen fuer dieselben Eckpunkte, und an der Grenze entstand eine Stufe. buildTile macht es genauso.
+    const ElevSnap& curS = d->elev.cur();
+    double gx = mxx * 4194304.0, gy = myy * 4194304.0;
     double ix = std::floor(gx), iy = std::floor(gy);
     float fx = (float)(gx - ix), fy = (float)(gy - iy);
     float c[4];
     for (int q = 0; q < 4; q++) {
         double cx = ix + (q & 1), cy = iy + (q >> 1);
-        if (!d->elev.sample(cx * 0.25, cy * 0.25, c[q], false)) return false;
+        const ElevSnap* sp = &curS;
+        { auto it = d->chunks.find(tkey(14, (int)cx >> 8, (int)cy >> 8)); if (it != d->chunks.end() && it->second.es.act) sp = &it->second.es; }
+        if (!d->elev.vertex((int)cx, (int)cy, c[q], false, *sp)) return false;
         float lx = (float)((cx * 0.25 / 1048576.0 - g.mx0) * g.S), lz = (float)((cy * 0.25 / 1048576.0 - g.my0) * g.S);
-        const CarveSeg* nearC[48];
-        size_t nn = 0;
+        // alle Abschnitte in Reichweite (wie buildTile): frueher hoechstens 48, an dichten Kreuzungen fehlten dann zufaellige Abschnitte
+        static thread_local std::vector<const CarveSeg*> nearC;
+        nearC.clear();
         int64_t key = gkeyAt(lx, lz);
         for (auto& kv : d->chunks) {
             const Chunk& ch = kv.second;
             if (ch.cgrid.empty() || lx < ch.x0 - 60 || lx > ch.x1 + 60 || lz < ch.z0 - 60 || lz > ch.z1 + 60) continue;
             auto it = ch.cgrid.find(key);
             if (it == ch.cgrid.end()) continue;
-            for (uint32_t i : it->second) if (nn < 48) nearC[nn++] = &ch.carves[i];
+            for (uint32_t i : it->second) nearC.push_back(&ch.carves[i]);
         }
-        if (nn) c[q] = carveHeight(lx, lz, c[q], nearC, nn);
+        if (!nearC.empty()) c[q] = carveHeight(lx, lz, c[q], nearC.data(), nearC.size(), (float)(0.25 / 1048576.0 * g.S), (float)(0.25 / 1048576.0 * g.S));
     }
     if (fx + fy <= 1.0f) h = c[0] + fx * (c[1] - c[0]) + fy * (c[2] - c[0]);
     else h = c[3] + (1 - fx) * (c[2] - c[3]) + (1 - fy) * (c[1] - c[3]);
@@ -3369,7 +4225,11 @@ bool World::surface(float x, float z, float yRef, float& h) {
             if (l2 < 1e-6f) continue;
             float tr = ((x - p.px[i]) * vx + (z - p.pz[i]) * vz) / l2, L = std::sqrt(l2);
             float t = clampv(tr, 0.0f, 1.0f);
-            float reach = p.hw + 0.6f, dd = std::hypot(x - (p.px[i] + vx * t), z - (p.pz[i] + vz * t));
+            // Abstand zum gezeichneten Band: quer von dessen Mitte (liegt bei Abbiegespuren/placement neben der Linie), laengs ueber die Enden hinaus
+            float cOff = p.pc.empty() ? 0.0f : p.pc[i] + (p.pc[i + 1] - p.pc[i]) * t;
+            float half = p.ph.empty() ? p.hw : p.ph[i] + (p.ph[i + 1] - p.ph[i]) * t;
+            float lat = ((x - p.px[i]) * -vz + (z - p.pz[i]) * vx) / L - cOff, over = (tr < 0 ? -tr : (tr > 1 ? tr - 1 : 0.0f)) * L;
+            float reach = half + 0.6f, dd = std::hypot(lat, over);
             if (dd > reach) continue;
             // Abschnitt ueber seine Enden hinaus linear fortsetzen (bis 1,5 m) und dort weich ausblenden. Frueher wurde am Ende abgeschnitten
             // und mit den Nachbarabschnitten gemittelt: das zog die Hoehe zu den Stuetzpunkten hin, die Steigung schwankte alle 5 m (Saegezahn).
@@ -3423,12 +4283,15 @@ bool World::surface(float x, float z, float yRef, float& h) {
             if (x < c.x0 - 10 || x > c.x1 + 10 || z < c.z0 - 10 || z > c.z1 + 10) continue;
             for (const RoadSeg& sg : c.segs) {
                 if (sg.klass > 6 || sg.ya > -1e8f) continue;   // Strassen mit eigener Hoehe sind oben abgedeckt
-                float reach = sg.hw + 0.15f;
-                if (x < std::min(sg.ax, sg.bx) - reach || x > std::max(sg.ax, sg.bx) + reach || z < std::min(sg.az, sg.bz) - reach || z > std::max(sg.az, sg.bz) + reach) continue;
+                float box = std::max(std::fabs(sg.offA), std::fabs(sg.offB)) + std::max(segHw(sg, 0), segHw(sg, 1)) + 0.15f;
+                if (x < std::min(sg.ax, sg.bx) - box || x > std::max(sg.ax, sg.bx) + box || z < std::min(sg.az, sg.bz) - box || z > std::max(sg.az, sg.bz) + box) continue;
                 float vx = sg.bx - sg.ax, vz = sg.bz - sg.az, l2 = vx * vx + vz * vz;
                 if (l2 < 1e-6f) continue;
-                float t = clampv(((x - sg.ax) * vx + (z - sg.az) * vz) / l2, 0.0f, 1.0f);
-                float qx = sg.ax + vx * t, qz = sg.az + vz * t, dd = std::hypot(x - qx, z - qz);
+                float tr = ((x - sg.ax) * vx + (z - sg.az) * vz) / l2, t = clampv(tr, 0.0f, 1.0f), L = std::sqrt(l2);
+                float qx = sg.ax + vx * t, qz = sg.az + vz * t;
+                // Abstand vom gezeichneten Band (Mitte um segOff neben der Linie), nicht von der OSM-Linie
+                float lat = ((x - sg.ax) * -vz + (z - sg.az) * vx) / L - segOff(sg, t), over = (tr < 0 ? -tr : (tr > 1 ? tr - 1 : 0.0f)) * L;
+                float reach = segHw(sg, t) + 0.15f, dd = std::hypot(lat, over);
                 if (dd >= reach) continue;
                 float hc;
                 if (!height(qx, qz, hc)) continue;
@@ -3493,7 +4356,8 @@ RoadHit World::nearestRoad(float x, float z, float maxDist, int maxKlass, float 
             float l = std::sqrt(l2);
             best.found = true; best.dist = dd; best.seg = &s;
             best.dx = vx / l; best.dz = vz / l; best.px = qx; best.pz = qz;
-            best.side = (x - s.ax) * (-best.dz) + (z - s.az) * best.dx;
+            best.cOff = segOff(s, t); best.hwAt = segHw(s, t);
+            best.side = (x - s.ax) * (-best.dz) + (z - s.az) * best.dx - best.cOff;   // von der Fahrbahnmitte (liegt bei Abbiegespuren neben der Linie)
             best.name = c.names[s.name];
         }
     }
@@ -3503,7 +4367,7 @@ RoadHit World::nearestRoad(float x, float z, float maxDist, int maxKlass, float 
 bool World::insideBuilding(float x, float z) {
     for (auto& kv : d->chunks)
         for (const Building& b : kv.second.buildings) {
-            if (x < b.minx || x > b.maxx || z < b.minz || z > b.maxz) continue;
+            if (!b.solid || x < b.minx || x > b.maxx || z < b.minz || z > b.maxz) continue;
             bool in = false;
             size_t n = b.poly.size() / 2;
             for (size_t i = 0, k = n - 1; i < n; k = i++) {

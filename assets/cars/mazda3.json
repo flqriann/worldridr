@@ -1,0 +1,12 @@
+{
+  "length": 4.46,
+  "paint": "mazda3",
+  "wheels": ["blesk"],
+  "lamps": {
+    "mazda3_rsignal": 2, "mazda3_lsignal": 2, "signal_r": 2,
+    "mazda3_stop": 1, "mazda3_zad": 1, "red car lights glass": 1,
+    "mazda3_zadhod": 3, "mazda3_prot": 3,
+    "mazda3_running": 4
+  },
+  "credit": "Mazda 3 - Sketchfab-Download aus mazda3.zip (Autor und Lizenz bitte von der Sketchfab-Seite ergaenzen)"
+}

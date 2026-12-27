@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -29,7 +30,7 @@ Font font;
 double simTime = 0;
 
 static Batch propsLit, propsUnlit, stopLines, mirrorQuad[3];
-static Target mirrorRT[3], sceneRT;
+static Target mirrorRT[3], sceneRT, sceneMS;   // sceneMS: Szene mit 4-facher Abtastung (Kantenglaettung), danach in sceneRT aufgeloest
 static Mesh skyMesh;
 
 static bool lightsOn();
@@ -118,7 +119,7 @@ static void presetValues(int q) {
     static const int traffic[3] = {6, 12, 22}, peds[3] = {4, 10, 20};
     cfg.quality = q;
     cfg.renderScale = scale[q]; cfg.bldDist = bld[q]; cfg.roadDist = road[q];
-    cfg.traffic = traffic[q]; cfg.peds = peds[q]; cfg.mirrors = q >= 1; cfg.msaa = q >= 2;
+    cfg.traffic = traffic[q]; cfg.peds = peds[q]; cfg.mirrors = q >= 1; cfg.msaa = q >= 1;
 }
 static void applyQualityGL() {
     world.setQuality(cfg.quality);
@@ -137,9 +138,12 @@ static void applyVehicle() {
     econ::setTank(cap[vehKind], use[vehKind]);
     if (old >= 0) econ::fuel = std::min(old, cap[vehKind]);
 }
+static bool testEnv = false, testReal = false; static float testHour = 12; static int testWeather = 0, testSpeed = 0;   // WR_HOUR/WR_REALENV: gespeicherte Werte behalten
 static void saveSettings() {
+    struct Keep { float h; int w, sp; bool re; } keep{envir::hour, envir::weather, envir::speedIdx, envir::realEnv};
+    if (testEnv) { envir::hour = testHour; envir::weather = testWeather; envir::speedIdx = testSpeed; envir::realEnv = testReal; }
     FILE* f = fopen("settings.cfg", "w");
-    if (!f) return;
+    if (!f) { if (testEnv) { envir::hour = keep.h; envir::weather = keep.w; envir::speedIdx = keep.sp; envir::realEnv = keep.re; } return; }
     fprintf(f, "quality=%d\nscale=%.2f\nmirrors=%d\ntraffic=%d\npolice=%d\nfaults=%d\nhud=%d\nminimap=%d\nautomatic=%d\ncamera=%d\ncar=%s\nmsaa=%d\nbld=%.0f\nroad=%.0f\npeds=%d\nmapq=%d\nhour=%.2f\nweather=%d\ntimespeed=%d\nrealenv=%d\n",
             cfg.quality, cfg.renderScale, (int)cfg.mirrors, cfg.traffic, (int)cfg.police, (int)cfg.faultPoints, cfg.hudMode, (int)cfg.minimap, (int)cfg.automatic, camMode,
             carModelSel >= 0 ? carModelName(carModelSel).c_str() : "builtin", (int)cfg.msaa, cfg.bldDist, cfg.roadDist, cfg.peds, (int)cfg.mapQuestions, envir::hour, envir::weather, envir::speedIdx, (int)envir::realEnv);
@@ -148,6 +152,7 @@ static void saveSettings() {
     fprintf(f, "veh=%d\nmoney=%.2f\ndiesel=%d\n", vehKind, econ::money, (int)cfg.diesel);
     keys::save(f);
     fclose(f);
+    if (testEnv) { envir::hour = keep.h; envir::weather = keep.w; envir::speedIdx = keep.sp; envir::realEnv = keep.re; }
 }
 // vor dem Fenster aufrufen (MSAA gilt nur beim Start)
 static bool loadSettings() {
@@ -287,7 +292,7 @@ static void spawnCar(bool nearCurrent) {
         if (h.found) {
             float dx = h.dx, dz = h.dz;
             if (h.seg->oneway == -1) { dx = -dx; dz = -dz; }
-            float off = h.seg->oneway ? 0.0f : h.seg->hw * 0.5f;
+            float off = h.cOff + (h.seg->oneway ? 0.0f : h.hwAt * 0.5f);
             x = h.px - dz * off; z = h.pz + dx * off;
             yaw = std::atan2(-dx, -dz);
         }
@@ -687,12 +692,26 @@ static void buildHUD(bool cockpit, bool loading) {
     // Quellenangabe: dezent (Pflicht der Datenanbieter), ausgeblendet nach einigen Sekunden im Spiel
     if (spawned && !loading) econ::buildHUD();
     if (!spawned || simTime - spawnedAt < 12 || menuOpen) ui.label(14, H - 8, 10, Color{210, 210, 214, 120}, world.attribution());
-    if (loading) {
-        float w = 300;
-        ui.geo.rrect(cx - w / 2, H * 0.5f - 26, w, 52, 14, Color{14, 17, 23, 200});
-        ui.labelC(cx, H * 0.5f - 2, 19, col::white, "Welt wird geladen ...");
-        snprintf(buf, sizeof buf, "%d Kacheln", world.pendingJobs());
-        ui.labelC(cx, H * 0.5f + 17, 12, col::gray, buf);
+    {   // Ladebildschirm (Hintergrund: loadScreenBackground): Schriftzug, duenne Fortschrittslinie, echte Angaben
+        static int maxPend = 0;
+        static float prog = 0;
+        if (loading) {
+            int pend = world.pendingJobs();
+            maxPend = std::max(maxPend, pend);
+            float target = maxPend > 0 ? 0.95f * (1.0f - (float)pend / maxPend) : 0.0f;   // die letzten 5 % = feine Hoehen am Startort
+            prog = std::max(prog, prog + (target - prog) * 0.06f);
+            const float lx = 64;
+            const Color dim{176, 168, 170, 255}, red{214, 38, 46, 255};
+            ui.label(lx, H - 136, 13, dim, "Welt wird geladen");
+            ui.label(lx, H - 92, 54, col::white, "worldridr");
+            ui.geo.rect(lx, H - 74, 360, 2, Color{255, 255, 255, 46});
+            ui.geo.rect(lx, H - 74, 360 * prog, 2, red);
+            snprintf(buf, sizeof buf, pend > 0 ? "Gel\xC3\xA4nde, Stra\xC3\x9F" "en und Geb\xC3\xA4ude  \xC2\xB7  %d Auftr\xC3\xA4ge offen" : "Feine H\xC3\xB6hen am Startort", pend);
+            ui.label(lx, H - 50, 13, dim, buf);
+            const GeoRef& gr = world.geo();
+            snprintf(buf, sizeof buf, "%.4f\xC2\xB0 %s   %.4f\xC2\xB0 %s", std::fabs(gr.lat0), gr.lat0 >= 0 ? "N" : "S", std::fabs(gr.lon0), gr.lon0 >= 0 ? "O" : "W");
+            if (gr.lat0 != 0 || gr.lon0 != 0) ui.labelR(W - 40, 48, 13, dim, buf);
+        } else { maxPend = 0; prog = 0; }
     }
     if (debugOverlay) {
         ui.geo.rrect(14, H - 240, 580, 204, 12, col::dark);
@@ -873,6 +892,7 @@ static void buildMenu() {
     float W = ui.W, H = ui.H;
     if (menuPage != 3) ui.geo.rect(0, 0, W, H, Color{4, 6, 10, started ? (uint8_t)150 : (uint8_t)70});
     float pw = (menuPage == 2 || menuPage == 4) ? 820.0f : (menuPage == 3 ? 480.0f : 440.0f);
+    if (menuPage == 2) { int pc = std::max(1, (int)((H - 110 - 52 - 252) / 52)); int cols = (9 + pc - 1) / pc; pw = std::max(pw, cols * 380.0f + 20.0f); }   // breiter, wenn die Spalten umbrechen
     ui.geo.rect(0, 0, pw + 64, H, Color{8, 10, 15, 215});
     ui.geo.rect(pw + 64, 0, 2, H, Color{255, 184, 48, 90});
     const float x = 64;
@@ -1031,110 +1051,99 @@ static void buildMenu() {
         if (item("Alle auf Standard", false, x, 260)) { keys::resetAll(); saveSettings(); }
         { float old = by; if (item("Fertig", false, x + 272, 260)) { menuPage = 2; keyListen = -1; } by = old; }
     } else {
-        // Einstellungen in zwei Spalten
-        float x2 = x + 380;
-        auto left = [&](const std::string& label, bool active = false) { return item(label, active, x, 360); };
-        auto right = [&](const std::string& label, float ry, bool active = false) {
-            float old = by;
-            by = ry;
-            bool h = item(label, active, x2, 360);
-            by = old;
-            return h;
-        };
-        static const char* qn[3] = {"Niedrig", "Mittel", "Hoch"};
+        // Einstellungen: drei Reiter; die Knoepfe brechen in weitere Spalten um, wenn die Fensterhoehe nicht reicht
+        static int tab = 0;
+        static int trafficOn = 12;   // Dichte, die beim Wiedereinschalten des Verkehrs gilt
+        if (cfg.traffic > 0) trafficOn = cfg.traffic;
+        static const char* tabs[3] = {"Grafik", "Fahren", "Welt & Verkehr"};
+        for (int t = 0; t < 3; t++) { float old = by; if (item(tabs[t], tab == t, x + t * 246, 236)) tab = t; by = old; }
+        by += 62;
+        struct Entry { std::string label; std::function<void()> act; bool active; };
+        std::vector<Entry> E;
         bool changed = false;
-        float ry = by;
-        if (left(std::string("Grafik: ") + qn[cfg.quality])) { presetValues((cfg.quality + 1) % 3); applyQualityGL(); changed = true; }
-        next();
-        {
-            static const float steps[5] = {0.5f, 0.6f, 0.7f, 0.85f, 1.0f};
-            int cur = 0;
-            for (int i = 0; i < 5; i++) if (std::fabs(steps[i] - cfg.renderScale) < 0.03f) cur = i;
-            char b[48];
-            snprintf(b, sizeof b, "Aufl\xC3\xB6sung: %d %%", (int)std::lround(steps[cur] * 100));
-            if (left(b)) { cfg.renderScale = steps[(cur + 1) % 5]; changed = true; }
-        }
-        next();
-        if (left(cfg.mirrors ? "Spiegel: an" : "Spiegel: aus")) { cfg.mirrors = !cfg.mirrors; changed = true; }
-        next();
-        {
-            const char* n = cfg.bldDist < 600 ? "Kurz" : cfg.bldDist < 1100 ? "Mittel" : "Weit";
-            if (left(std::string("Sichtweite: ") + n)) {
+        auto add = [&](const std::string& l, std::function<void()> f, bool active = false) { E.push_back({l, std::move(f), active}); };
+        static const char* qn[3] = {"Niedrig", "Mittel", "Hoch"};
+        if (tab == 0) {
+            add(std::string("Grafik: ") + qn[cfg.quality], [&] { presetValues((cfg.quality + 1) % 3); applyQualityGL(); if (cfg.traffic > 0) trafficOn = cfg.traffic; changed = true; });
+            {
+                static const float steps[5] = {0.5f, 0.6f, 0.7f, 0.85f, 1.0f};
+                int cur = 0;
+                for (int i = 0; i < 5; i++) if (std::fabs(steps[i] - cfg.renderScale) < 0.03f) cur = i;
+                char b[48];
+                snprintf(b, sizeof b, "Aufl\xC3\xB6sung: %d %%", (int)std::lround(steps[cur] * 100));
+                add(b, [&, cur] { cfg.renderScale = steps[(cur + 1) % 5]; changed = true; });
+            }
+            add(cfg.mirrors ? "Spiegel: an" : "Spiegel: aus", [&] { cfg.mirrors = !cfg.mirrors; changed = true; });
+            add(std::string("Sichtweite: ") + (cfg.bldDist < 600 ? "Kurz" : cfg.bldDist < 1100 ? "Mittel" : "Weit"), [&] {
                 if (cfg.bldDist < 600) { cfg.bldDist = 800; cfg.roadDist = 1000; }
                 else if (cfg.bldDist < 1100) { cfg.bldDist = 1500; cfg.roadDist = 1800; }
                 else { cfg.bldDist = 450; cfg.roadDist = 600; }
                 changed = true;
+            });
+            add(cfg.msaa ? "Kantengl\xC3\xA4ttung: an" : "Kantengl\xC3\xA4ttung: aus", [&] { cfg.msaa = !cfg.msaa; changed = true; });
+            add(cfg.hudMode == 0 ? "Anzeige: ruhig" : "Anzeige: ausf\xC3\xBC" "hrlich", [&] { cfg.hudMode = 1 - cfg.hudMode; changed = true; });
+            add(cfg.minimap ? "Minimap: an" : "Minimap: aus", [&] { cfg.minimap = !cfg.minimap; changed = true; });
+            add(camMode == 0 ? "Kamera: Cockpit" : "Kamera: au\xC3\x9F" "en", [&] { camMode = (camMode + 1) % 2; changed = true; });
+        } else if (tab == 1) {
+            add("Auto: " + carModelName(carModelSel) + "  (Katalog)", [&] { menuPage = 3; });
+            add(cfg.diesel ? "Motor: Diesel (Turbo)" : "Motor: Benzin (Turbo)", [&] { cfg.diesel = !cfg.diesel; car.setEngine(cfg.diesel ? 1 : 0); changed = true; });
+            add(cfg.automatic ? "Getriebe: Automatik" : "Getriebe: Schaltung", [&] { cfg.automatic = !cfg.automatic; changed = true; });
+            add(cfg.faultPoints ? "Fehlerpunkte: an" : "Fehlerpunkte: aus", [&] { cfg.faultPoints = !cfg.faultPoints; changed = true; });
+            add(cfg.mapQuestions ? "Kartenfragen: an" : "Kartenfragen: aus", [&] { cfg.mapQuestions = !cfg.mapQuestions; changed = true; });
+            add(input.shifterReady() ? "Schalthebel neu einrichten" : "Schalthebel einrichten", [&] { closeMenu(); startShifterSetup(); });
+            add("Tasten belegen", [&] { menuPage = 4; });
+        } else {
+            // Verkehr: eigener An/Aus-Schalter, Dichte nur wenn an
+            add(cfg.traffic > 0 ? "Verkehr: an" : "Verkehr: aus", [&] { cfg.traffic = cfg.traffic > 0 ? 0 : trafficOn; traffic::wanted = cfg.traffic; changed = true; }, cfg.traffic > 0);
+            if (cfg.traffic > 0) {
+                static const int steps[5] = {4, 8, 12, 18, 24};
+                int cur = 0;
+                for (int i = 0; i < 5; i++) if (steps[i] <= cfg.traffic) cur = i;
+                add("Verkehrsdichte: " + std::to_string(cfg.traffic) + " Fahrzeuge", [&, cur] { cfg.traffic = trafficOn = steps[(cur + 1) % 5]; traffic::wanted = cfg.traffic; changed = true; });
+            }
+            add(cfg.police ? "Polizei: an" : "Polizei: aus", [&] { cfg.police = !cfg.police; changed = true; });
+            {
+                static const int steps[5] = {0, 5, 10, 20, 30};
+                int cur = 0;
+                for (int i = 0; i < 5; i++) if (steps[i] <= cfg.peds) cur = i;
+                add(cfg.peds == 0 ? std::string("Fu\xC3\x9Fg\xC3\xA4nger: aus") : "Fu\xC3\x9Fg\xC3\xA4nger: " + std::to_string(cfg.peds), [&, cur] { cfg.peds = steps[(cur + 1) % 5]; ped::wanted = cfg.peds; changed = true; });
+            }
+            {
+                static const float presets[6] = {-1.0f, 6.5f, 12.0f, 17.5f, 19.8f, 23.0f};
+                static const char* pn[6] = {"Jetzt", "Morgen", "Mittag", "Abend", "D\xC3\xA4mmerung", "Nacht"};
+                int cur = -1;
+                for (int i = 1; i < 6; i++) if (std::fabs(presets[i] - envir::hour) < 0.26f) cur = i;
+                char b[64];
+                int hh = (int)envir::hour, mm = (int)((envir::hour - hh) * 60);
+                snprintf(b, sizeof b, "Tageszeit: %02d:%02d%s%s", hh, mm, cur > 0 ? "  " : "", cur > 0 ? pn[cur] : "");
+                if (envir::realEnv) snprintf(b, sizeof b, "Tageszeit: %02d:%02d (echt am Ort)", hh, mm);
+                add(b, [&, cur] {
+                    if (envir::realEnv) return;
+                    int nx = cur < 0 ? 1 : cur + 1;
+                    envir::hour = nx >= 6 ? envir::systemHour() : presets[nx];
+                    changed = true;
+                });
+            }
+            add(std::string("Wetter: ") + envir::weatherName[envir::weather] + (envir::realEnv ? " (echt am Ort)" : ""), [&] { if (!envir::realEnv) { envir::weather = (envir::weather + 1) % 6; changed = true; } });
+            add(envir::realEnv ? "Echte Zeit & Wetter am Ort: an" : "Echte Zeit & Wetter am Ort: aus", [&] { envir::realEnv = !envir::realEnv; changed = true; });
+            {
+                static const char* sn[4] = {"Uhr steht", "Echtzeit", "30-fach", "120-fach"};
+                add(std::string("Zeitablauf: ") + sn[envir::speedIdx], [&] { envir::speedIdx = (envir::speedIdx + 1) % 4; changed = true; });
             }
         }
-        next();
-        {
-            static const int steps[6] = {0, 4, 8, 12, 18, 24};
-            int cur = 0;
-            for (int i = 0; i < 6; i++) if (steps[i] <= cfg.traffic) cur = i;
-            if (left(cfg.traffic == 0 ? std::string("Verkehr: aus") : "Verkehr: " + std::to_string(cfg.traffic) + " Fahrzeuge")) {
-                cfg.traffic = steps[(cur + 1) % 6];
-                traffic::wanted = cfg.traffic;
-                changed = true;
-            }
+        // Spalten: so viele Zeilen, wie bis kurz vor den unteren Rand passen (Platz fuer "Zurueck" und den Hinweis)
+        float top = by;
+        int perCol = std::max(1, (int)((H - 110 - 52 - top) / 52));
+        int clicked = -1;
+        for (size_t i = 0; i < E.size(); i++) {
+            float old = by;
+            by = top + (float)(i % perCol) * 52;
+            if (item(E[i].label, E[i].active, x + (float)(i / perCol) * 380, 360)) clicked = (int)i;
+            by = old;
         }
-        next();
-        if (left(cfg.msaa ? "Kantengl\xC3\xA4ttung: an (nach Neustart)" : "Kantengl\xC3\xA4ttung: aus")) { cfg.msaa = !cfg.msaa; changed = true; }
-        next();
-        if (left(cfg.mapQuestions ? "Kartenfragen: an" : "Kartenfragen: aus")) { cfg.mapQuestions = !cfg.mapQuestions; changed = true; }
-        next();
-        if (left(cfg.diesel ? "Motor: Diesel (Turbo)" : "Motor: Benzin (Turbo)")) { cfg.diesel = !cfg.diesel; car.setEngine(cfg.diesel ? 1 : 0); changed = true; }
-        next();
-        {
-            static const float presets[6] = {-1.0f, 6.5f, 12.0f, 17.5f, 19.8f, 23.0f};
-            static const char* pn[6] = {"Jetzt", "Morgen", "Mittag", "Abend", "DÃ¤mmerung", "Nacht"};
-            int cur = -1;
-            for (int i = 1; i < 6; i++) if (std::fabs(presets[i] - envir::hour) < 0.26f) cur = i;
-            char b[64];
-            int hh = (int)envir::hour, mm = (int)((envir::hour - hh) * 60);
-            snprintf(b, sizeof b, "Tageszeit: %02d:%02d%s%s", hh, mm, cur > 0 ? "  " : "", cur > 0 ? pn[cur] : "");
-            if (envir::realEnv) snprintf(b, sizeof b, "Tageszeit: %02d:%02d (echt am Ort)", hh, mm);
-            if (left(b) && !envir::realEnv) {
-                int nx = cur < 0 ? 1 : cur + 1;
-                envir::hour = nx >= 6 ? envir::systemHour() : presets[nx];
-                changed = true;
-            }
-        }
-        next();
-        if (left(std::string("Wetter: ") + envir::weatherName[envir::weather] + (envir::realEnv ? " (echt am Ort)" : "")) && !envir::realEnv) { envir::weather = (envir::weather + 1) % 6; changed = true; }
-        next();
-        if (left(envir::realEnv ? "Echte Zeit & Wetter am Ort: an" : "Echte Zeit & Wetter am Ort: aus")) { envir::realEnv = !envir::realEnv; changed = true; }
-        next();
-        float leftEnd = by;
-        if (right(cfg.police ? "Polizei: an" : "Polizei: aus", ry)) { cfg.police = !cfg.police; changed = true; }
-        ry += 52;
-        {
-            static const char* sn[4] = {"Uhr steht", "Echtzeit", "30-fach", "120-fach"};
-            if (right(std::string("Zeitablauf: ") + sn[envir::speedIdx], ry)) { envir::speedIdx = (envir::speedIdx + 1) % 4; changed = true; }
-            ry += 52;
-        }
-        {
-            static const int steps[5] = {0, 5, 10, 20, 30};
-            int cur = 0;
-            for (int i = 0; i < 5; i++) if (steps[i] <= cfg.peds) cur = i;
-            if (right(cfg.peds == 0 ? std::string("Fu\xC3\x9Fg\xC3\xA4nger: aus") : "Fu\xC3\x9Fg\xC3\xA4nger: " + std::to_string(cfg.peds), ry)) { cfg.peds = steps[(cur + 1) % 5]; ped::wanted = cfg.peds; changed = true; }
-            ry += 52;
-        }
-        if (right(cfg.faultPoints ? "Fehlerpunkte: an" : "Fehlerpunkte: aus", ry)) { cfg.faultPoints = !cfg.faultPoints; changed = true; }
-        ry += 52;
-        if (right(cfg.hudMode == 0 ? "Anzeige: ruhig" : "Anzeige: ausf\xC3\xBC" "hrlich", ry)) { cfg.hudMode = 1 - cfg.hudMode; changed = true; }
-        ry += 52;
-        if (right(cfg.minimap ? "Minimap: an" : "Minimap: aus", ry)) { cfg.minimap = !cfg.minimap; changed = true; }
-        ry += 52;
-        if (right(cfg.automatic ? "Getriebe: Automatik" : "Getriebe: Schaltung", ry)) { cfg.automatic = !cfg.automatic; changed = true; }
-        ry += 52;
-        if (right(camMode == 0 ? "Kamera: Cockpit" : "Kamera: au\xC3\x9F" "en", ry)) { camMode = (camMode + 1) % 2; changed = true; }
-        ry += 52;
-        if (right("Auto: " + carModelName(carModelSel) + "  (Katalog)", ry)) menuPage = 3;
-        ry += 52;
-        if (right(input.shifterReady() ? "Schalthebel neu einrichten" : "Schalthebel einrichten", ry)) { closeMenu(); startShifterSetup(); }
-        by = std::max(leftEnd, ry + 52) + 8;
+        if (clicked >= 0) E[clicked].act();   // erst nach dem Zeichnen ausfuehren
+        by = top + (float)std::min<size_t>(E.size(), (size_t)perCol) * 52 + 8;
         if (item("Zur\xC3\xBC" "ck")) menuPage = 0;
-        { float old = by; if (item("Tasten belegen", false, x2, 360)) menuPage = 4; by = old; }
         if (changed) saveSettings();
         ui.label(x, H - 24, 12, col::gray, "Niedrig = schnellste Darstellung f\xC3\xBCr schwache Rechner. \xC3\x84nderungen werden automatisch gespeichert.");
     }
@@ -1220,6 +1229,7 @@ int main(int argc, char** argv) {
     }
     loadConfig();
     bool haveSettings = loadSettings();
+    if (std::getenv("WR_HOUR") || std::getenv("WR_REALENV")) { testEnv = true; testHour = envir::hour; testWeather = envir::weather; testSpeed = envir::speedIdx; testReal = envir::realEnv; }   // Testwerte nicht speichern
     if (const char* th = std::getenv("WR_HOUR")) { envir::hour = (float)atof(th); envir::speedIdx = 0; }   // Test: feste Uhrzeit
     if (const char* re = std::getenv("WR_REALENV")) envir::realEnv = atoi(re) != 0;                    // Test: echte Zeit/Wetter
     double shotAt = -1;
@@ -1291,7 +1301,7 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-    if (!cfg.vr && cfg.msaa) { SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1); SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 4); }
+    // Fenster ohne Mehrfachabtastung: die Szene wird bei eingeschalteter Kantenglaettung im eigenen MSAA-Puffer gezeichnet
     win = SDL_CreateWindow("worldridr", cfg.width, cfg.height, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | (cfg.fullscreen ? SDL_WINDOW_FULLSCREEN : 0));
     if (!win) { logMsg("Fenster: %s", SDL_GetError()); return 1; }
     SDL_GLContext ctx = SDL_GL_CreateContext(win);
@@ -1519,7 +1529,7 @@ int main(int argc, char** argv) {
             }
 
             roadHit = world.nearestRoad(car.pos.x, car.pos.z, 400, 7, car.pos.y - 0.55f);
-            onRoad = !roadHit.found || roadHit.dist < roadHit.seg->hw + 0.8f;
+            onRoad = !roadHit.found || std::fabs(roadHit.side) < roadHit.hwAt + 0.8f;
             if (roadHit.found && roadHit.dist > 60) roadHit.found = false;
             Vec3 f = car.forward();
             wrongWay = false; laneOffset = 0;
@@ -1574,7 +1584,7 @@ int main(int argc, char** argv) {
                 if (roadHit.found) {
                     float sgn = (f.x * roadHit.dx + f.z * roadHit.dz) >= 0 ? 1.0f : -1.0f;
                     float errR = sgn * (roadHit.dx * (-f.z) + roadHit.dz * f.x);
-                    float target = roadHit.seg->oneway ? 0.0f : roadHit.seg->hw * 0.5f;
+                    float target = roadHit.seg->oneway ? 0.0f : roadHit.hwAt * 0.5f;
                     car.steer = clampv(errR * 2.0f + (target - laneOffset) * 0.12f, -1.0f, 1.0f);
                 }
             }
@@ -1590,11 +1600,26 @@ int main(int argc, char** argv) {
             Vec3 prev = car.pos;
             car.update(dt, world);
             crashCooldown -= dt;
-            if (world.insideBuilding(car.pos.x, car.pos.z) || editor::blocked(car.pos.x, car.pos.z, car.pos.y)) {
+            // Kollision mit Gebaeuden/Objekten: ganzer Grundriss (Mitte, Ecken, Front-/Heckmitte), nicht nur der Mittelpunkt. Frueher steckte die
+            // Front bis gut 2 m in der Wand, bevor etwas geschah.
+            auto bodyHit = [&](Vec3 p) {
+                Vec3 f = car.forward();
+                f.y = 0;
+                f = length(f) > 1e-4f ? normalize(f) : Vec3{0, 0, -1};
+                Vec3 rt{-f.z, 0, f.x};
+                float hw = car.kind > 0 ? 0.30f : 0.85f, hl = car.kind > 0 ? 0.95f : 2.10f;
+                const float pts[7][2] = {{0, 0}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}, {0, 1}, {0, -1}};
+                for (auto& q : pts) {
+                    Vec3 c = p + rt * (q[0] * hw) + f * (q[1] * hl);
+                    if (world.insideBuilding(c.x, c.z) || editor::blocked(c.x, c.z, p.y)) return true;
+                }
+                return false;
+            };
+            if (bodyHit(car.pos) && !bodyHit(prev)) {   // nur wenn der Schritt hineinfuehrt (steckt das Auto schon fest, kann es heraus fahren)
                 if (autodrive) logMsg("Kollision mit Gebaeude/Objekt bei x=%.1f z=%.1f y=%.1f (Tempo %.1f)", car.pos.x, car.pos.z, car.pos.y, length(car.vel) * 3.6f);
                 car.pos.x = prev.x; car.pos.z = prev.z;
                 bool hard = length(car.vel) > 1.5f;
-                car.vel = car.vel * -0.15f;
+                car.vel = Vec3{car.vel.x * -0.15f, car.vel.y, car.vel.z * -0.15f};   // nur waagrecht abprallen (frueher auch senkrecht: Huepfer)
                 if (hard && crashCooldown <= 0) { script.event("crash"); traffic::offence(2); econ::onCrash(); crashCooldown = 2.0f; }
             }
             if (car.evStall) script.event("stall");
@@ -1676,6 +1701,29 @@ int main(int argc, char** argv) {
                 if (!rcDone) {
                     rcDone = true;
                     std::vector<RoadSeg> segs; world.collectSegs(segs);
+                    {   // Gelaende ueber der Fahrbahn (Mitte und beide Raender, feine Gelaendestufe bis 300 m): soll 0 sein
+                        int nP = 0, over5 = 0, over20 = 0; float worstO = 0, wx = 0, wz = 0;
+                        for (const RoadSeg& s : segs) {
+                            float L = std::hypot(s.bx - s.ax, s.bz - s.az);
+                            if (L < 1 || s.ya < -1e8f) continue;
+                            float mx = (s.ax + s.bx) * 0.5f, mz = (s.az + s.bz) * 0.5f;
+                            if (std::hypot(mx - car.pos.x, mz - car.pos.z) > 300) continue;
+                            float nx = -(s.bz - s.az) / L, nz = (s.bx - s.ax) / L;
+                            for (float dd = 0.5f; dd < L; dd += 2.0f) {
+                                float t = dd / L, y = s.ya + (s.yb - s.ya) * t, hw = segHw(s, t) * 0.92f, off = segOff(s, t);
+                                for (float side : {-1.0f, 0.0f, 1.0f}) {
+                                    float x = s.ax + (s.bx - s.ax) * t + nx * (off + side * hw), z = s.az + (s.bz - s.az) * t + nz * (off + side * hw), th = 0;
+                                    if (!world.height(x, z, th)) continue;
+                                    nP++;
+                                    float o = th - y;
+                                    if (o > 0.05f) over5++;
+                                    if (o > 0.20f) { over20++; if (std::getenv("WR_ROADCHECK")[0] == '2' && over20 <= 30) logMsg("  UEBER %.2f m way %lld klass=%d seite=%.0f x=%.1f z=%.1f", o, (long long)s.wid, s.klass, side, x, z); }
+                                    if (o > worstO) { worstO = o; wx = x; wz = z; }
+                                }
+                            }
+                        }
+                        logMsg("UEBERDECKT: %d Messpunkte, Gelaende ueber Fahrbahn >5 cm: %d, >20 cm: %d, schlimmster %.2f m bei x=%.1f z=%.1f", nP, over5, over20, worstO, wx, wz);
+                    }
                     int n = 0, bump10 = 0, bump25 = 0, steep = 0; float worst = 0, worstX = 0, worstZ = 0, sumAbs = 0;
                     for (const RoadSeg& s : segs) {
                         if (s.klass > 6) continue;
@@ -1696,9 +1744,30 @@ int main(int argc, char** argv) {
                             if (c > worst) { worst = c; worstX = s.ax + (s.bx - s.ax) * (dd + 1) / L; worstZ = s.az + (s.bz - s.az) * (dd + 1) / L; }
                             if (std::fabs(h1 - h0) > 0.16f) { steep++; if (std::getenv("WR_ROADCHECK")[0] == '2' && steep < 40) logMsg("  STEIL %.0f%% x=%.1f z=%.1f klass=%d ya=%.2f yb=%.2f L=%.0f", std::fabs(h1 - h0) * 100, s.ax + (s.bx - s.ax) * dd / L, s.az + (s.bz - s.az) * dd / L, s.klass, s.ya, s.yb, L); }
                             if (c > 0.10f && std::getenv("WR_ROADCHECK")[0] == '2') { float qx = s.ax + (s.bx - s.ax) * (dd + 1) / L, qz = s.az + (s.bz - s.az) * (dd + 1) / L, th = 0; world.height(qx, qz, th);
-                                logMsg("  KNICK %.2f x=%.1f z=%.1f klass=%d ya=%.2f yb=%.2f h=%.2f %.2f %.2f gelaende=%.2f", c, qx, qz, s.klass, s.ya, s.yb, h0, h1, h2, th); }
+                                logMsg("  KNICK %.2f way %lld x=%.1f z=%.1f klass=%d ya=%.2f yb=%.2f h=%.2f %.2f %.2f gelaende=%.2f", c, (long long)s.wid, qx, qz, s.klass, s.ya, s.yb, h0, h1, h2, th); }
                             yr = h1 + 0.5f;
                         }
+                    }
+                    {   // Spurstabilitaet: rechte Spur (Fahrtrichtung) an Stoessen zweier Abschnitte derselben Strasse, alt (symmetrisch) und neu
+                        int nJ = 0, jumpOld = 0, jumpNew = 0; float maxOld = 0, maxNew = 0;
+                        for (size_t a1 = 0; a1 < segs.size(); a1++) {
+                            const RoadSeg& s1 = segs[a1];
+                            if (s1.klass > 5 || std::hypot((s1.ax + s1.bx) * 0.5f - car.pos.x, (s1.az + s1.bz) * 0.5f - car.pos.z) > 600) continue;
+                            for (size_t a2 = 0; a2 < segs.size(); a2++) {
+                                const RoadSeg& s2 = segs[a2];
+                                if (a2 == a1 || s2.name != s1.name || s2.oneway != s1.oneway || s2.klass != s1.klass) continue;
+                                if (std::fabs(s2.ax - s1.bx) > 0.05f || std::fabs(s2.az - s1.bz) > 0.05f) continue;
+                                float l1 = std::hypot(s1.bx - s1.ax, s1.bz - s1.az), l2 = std::hypot(s2.bx - s2.ax, s2.bz - s2.az);
+                                if (l1 < 0.5f || l2 < 0.5f) continue;
+                                float d1x = (s1.bx - s1.ax) / l1, d1z = (s1.bz - s1.az) / l1, d2x = (s2.bx - s2.ax) / l2, d2z = (s2.bz - s2.az) / l2;
+                                if (d1x * d2x + d1z * d2z < 0.95f) continue;   // nur geradeaus
+                                auto rl = [](const RoadSeg& q, float t, bool sym) { float hw = sym ? q.hw : segHw(q, t), off = sym ? 0.0f : segOff(q, t), lw = 2.0f * q.hw / std::max(1, (int)q.lanes); return q.lanes < 2 ? off : hw + off - lw * 0.5f; };
+                                float o1 = rl(s1, 1, true), o2 = rl(s2, 0, true), n1 = rl(s1, 1, false), n2 = rl(s2, 0, false);
+                                float jo = std::fabs(o1 - o2), jn = std::fabs(n1 - n2);
+                                nJ++; if (jo > 0.5f) jumpOld++; if (jn > 0.5f) jumpNew++; if (jn > 0.5f && std::getenv("WR_ROADCHECK")[0] == '2') logMsg("  SPURSPRUNG %.2f bei x=%.1f z=%.1f klass=%d einbahn=%d spuren %d->%d hw %.2f->%.2f (Ende %.2f/%.2f) versatz %.2f/%.2f", jn, s1.bx, s1.bz, s1.klass, s1.oneway, s1.lanes, s2.lanes, s1.hw, s2.hw, segHw(s1, 1), segHw(s2, 0), segOff(s1, 1), segOff(s2, 0)); maxOld = std::max(maxOld, jo); maxNew = std::max(maxNew, jn);
+                            }
+                        }
+                        logMsg("LANECHECK stoesse=%d sprung>0.5m alt=%d neu=%d max alt=%.2f neu=%.2f", nJ, jumpOld, jumpNew, maxOld, maxNew);
                     }
                     logMsg("ROADCHECK proben=%d mittel=%.4f knick>0.10=%d knick>0.25=%d steil>16%%=%d max=%.2f bei x=%.1f z=%.1f", n, n ? sumAbs / n : 0.0f, bump10, bump25, steep, worst, worstX, worstZ);
                 }
@@ -1715,7 +1784,8 @@ int main(int argc, char** argv) {
                         for (float d = 0; d < L; d += 2.0f) {
                             float x = pts[i].x + (pts[i + 1].x - pts[i].x) * d / L, z = pts[i].z + (pts[i + 1].z - pts[i].z) * d / L, hT = 0, hS = 0;
                             world.height(x, z, hT); world.surface(x, z, 1e9f, hS);
-                            logMsg("PROFIL s=%.0f terrain=%.2f flaeche=%.2f sprung=%.2f", acc + d, hT, hS, (acc + d) > 0 ? hS - prevS : 0.0f);
+                            float hL = hT; world.surface(x, z, hT + 1.5f, hL);   // unterste Fahrflaeche (z. B. Strasse unter einer Bruecke)
+                            logMsg("PROFIL s=%.0f terrain=%.2f flaeche=%.2f unten=%.2f sprung=%.2f", acc + d, hT, hS, hL, (acc + d) > 0 ? hS - prevS : 0.0f);
                             prevS = hS;
                         }
                         acc += L;
@@ -1727,6 +1797,7 @@ int main(int argc, char** argv) {
             float load = car.engineOn ? clampv(car.throttle * 0.9f + 0.1f, 0.0f, 1.0f) : (car.starter ? 0.5f : 0.0f);
             audioRain(std::min(1.0f, envir::rainLevel()));
             audioEngine(4, car.engineType != 0);
+            audioProfile(carSoundProfile(vehKind));   // Klang des gewaehlten Fahrzeugs (Modell/Moped/Motorrad)
             audioSet(car.rpm(), load, std::fabs(car.speed()), input.horn);
             audioSiren(traffic::sirenLevel());
             input.setFFB(car.ffb, dt);
@@ -1820,11 +1891,16 @@ int main(int argc, char** argv) {
         }
         if (pcUi) { ui.geo.v.swap(savedGeo); ui.text.v.swap(savedText); } // eigentliches Menue fuer das PC-Fenster zurueck
         if (!drewWindow) {
-            bool scaled = cfg.renderScale < 0.97f && !edit;
-            int rw = scaled ? std::max(320, (int)(ww * cfg.renderScale)) : ww, rh = scaled ? std::max(180, (int)(wh * cfg.renderScale)) : wh;
+            // Kantenglaettung: Szene in einen Puffer mit 4-facher Abtastung, aufloesen, dann FXAA beim Hochskalieren auf das Fenster.
+            // Frueher wirkte MSAA nur auf das Fenster - bei Renderaufloesung < 100 % (Szene im eigenen Puffer) also gar nicht.
+            bool aa = cfg.msaa && !edit;
+            bool scaled = (cfg.renderScale < 0.97f && !edit) || aa;
+            float rs = cfg.renderScale < 0.97f && !edit ? cfg.renderScale : 1.0f;
+            int rw = scaled ? std::max(320, (int)(ww * rs)) : ww, rh = scaled ? std::max(180, (int)(wh * rs)) : wh;
             if (scaled) {
                 if (sceneRT.w != rw || sceneRT.h != rh) sceneRT.create(rw, rh);
-                glBindFramebuffer(GL_FRAMEBUFFER, sceneRT.fbo);
+                if (aa && (sceneMS.w != rw || sceneMS.h != rh) && sceneMS.samples >= 0) { sceneMS.create(rw, rh, 4); if (!sceneMS.fbo) sceneMS.samples = -1; }
+                glBindFramebuffer(GL_FRAMEBUFFER, aa && sceneMS.fbo ? sceneMS.fbo : sceneRT.fbo);
             } else glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glViewport(0, 0, rw, rh);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1853,19 +1929,35 @@ int main(int argc, char** argv) {
                 }
                 camDist = want < camDist ? want : camDist + std::min(want - camDist, dt * 3.0f);   // sofort heran, langsam zurueck
                 camM = mul(translate(car.pos + back * camDist + Vec3{0, 0.6f + 1.6f * camDist / 7.2f, 0}), mul(rotY(yaw), rotX(-0.20f + lookPitch)));
+                if (const char* sc = std::getenv("WR_SKYCAM")) { // Test: Luftbild "hoehe,abstand,neigung,drehung"
+                    float hy = 120, dist = 150, pit = -0.6f, rot = 0;
+                    sscanf(sc, "%f,%f,%f,%f", &hy, &dist, &pit, &rot);
+                    float y2 = yaw + rot;
+                    camM = mul(translate(car.pos + Vec3{std::sin(y2), 0, std::cos(y2)} * dist + Vec3{0, hy, 0}), mul(rotY(y2), rotX(pit)));
+                }
             }
             Mat4 view = rigidInverse(camM), proj = perspective(cfg.fov * PI / 180.0f, aspect, 0.2f, 16000.0f);
             mainVP = mul(proj, view);
+            world.setView(mainVP, spawned);   // feine Hoehen: nur ausser Sicht tauschen, nach dem Start nie unter dem Auto
             if (edit && !menuOpen) editor::update(dt, mainVP, (float)ww, (float)wh);
             drawScene(view, proj, xformPoint(camM, {0, 0, 0}));
             if (spawned) drawOwnCar(mainVP, cockpit && !(menuOpen && !started));
             if (edit) editor::drawGizmos(mainVP);
             if (scaled) { // niedrigere Renderaufloesung auf Fenstergroesse hochskalieren; Oberflaeche bleibt scharf
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, sceneRT.fbo);
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-                glViewport(0, 0, ww, wh);
-                glBlitFramebuffer(0, 0, rw, rh, 0, 0, ww, wh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                if (aa && sceneMS.fbo) { // Mehrfachabtastung aufloesen
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, sceneMS.fbo);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, sceneRT.fbo);
+                    glBlitFramebuffer(0, 0, rw, rh, 0, 0, rw, rh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                }
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                glViewport(0, 0, ww, wh);
+                if (aa) gfxFxaa(sceneRT.tex, rw, rh);   // FXAA glaettet, was MSAA nicht erfasst (Kanten in Texturen, Glanzpunkte), und skaliert mit
+                else {
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, sceneRT.fbo);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+                    glBlitFramebuffer(0, 0, rw, rh, 0, 0, ww, wh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                }
             }
             if (menuOpen && menuPage == 3) { // Autokatalog: Vorschau rechts neben der Liste
                 int x0 = (int)((480.0f + 66) * wh / uiH);
@@ -1875,6 +1967,7 @@ int main(int argc, char** argv) {
                 glViewport(0, 0, ww, wh);
             }
             if (worldmap::active()) worldmap::draw(ortho(0, uiW, uiH, 0), ww, wh);
+            if (!spawned && !worldmap::active() && !edit) { glViewport(0, 0, ww, wh); loadScreenBackground(ortho(0, uiW, uiH, 0), uiW, uiH); }   // Carbon statt halb geladener Welt
             ui.flush(ortho(0, uiW, uiH, 0));
             if (menuOpen && menuPage == 3) drawThumbs(ortho(0, uiW, uiH, 0));
         }

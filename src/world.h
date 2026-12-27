@@ -19,7 +19,12 @@ struct RoadSeg {
     uint8_t ring = 0;   // Kreisverkehr: 1 = Aussenseite rechts der Laufrichtung, 2 = links, 0 = kein Kreisverkehr
     int64_t wid = 0;    // OSM-Weg-ID (fuer Hoehen-Overrides im Studio)
     float ya = -1e9f, yb = -1e9f;   // Fahrbahnhoehe an den Enden bei Bruecken/Tunneln/Rampen; -1e9 = folgt dem Gelaende
+    // Fahrbahn liegt nicht immer mittig zur OSM-Linie (Abbiegespur auf einer Seite, placement=*): Versatz der Fahrbahnmitte
+    // (+ = rechts der Richtung a->b) und halbe Breite an beiden Enden; hwA < 0 = ueberall hw
+    float offA = 0, offB = 0, hwA = -1, hwB = -1;
 };
+inline float segOff(const RoadSeg& s, float t) { return s.offA + (s.offB - s.offA) * t; }
+inline float segHw(const RoadSeg& s, float t) { return s.hwA < 0 ? s.hw : s.hwA + (s.hwB - s.hwA) * t; }
 // Ampel (0), Stoppschild (1), Vorrang geben (2) - jeweils fuer eine Anfahrtsrichtung
 struct Control {
     Vec3 pos;
@@ -58,10 +63,12 @@ struct MapConflict { // Unklarheit in den Kartendaten (z. B. Spurzahl wechselt v
 struct Building {
     float minx, minz, maxx, maxz;
     std::vector<float> poly;
+    bool solid = true;   // false: Dach/Carport/Ueberbau (beginnt erst in der Hoehe), keine Wand fuer die Kollision
 };
 struct RoadHit {
     bool found = false;
-    float dist = 1e9f, side = 0, dx = 0, dz = -1, px = 0, pz = 0;
+    float dist = 1e9f, side = 0, dx = 0, dz = -1, px = 0, pz = 0;   // side: Abstand von der Fahrbahnmitte (nicht von der OSM-Linie)
+    float hwAt = 0, cOff = 0;                                         // halbe Fahrbahnbreite und Versatz der Mitte an dieser Stelle
     const RoadSeg* seg = nullptr;
     std::string name;
 };
@@ -71,6 +78,9 @@ public:
     void init(const Config& cfg);
     void setOrigin(double lat, double lon);
     void update(Vec3 carPos, double now);
+    void setView(const Mat4& vp, bool driving);   // Kamera (fuer "ausser Sicht"), driving = Auto faehrt (nahe Bereiche nicht mehr tauschen)
+    int swapVersion() const;                      // zaehlt, wenn Bereiche mit neuen Hoehen ausgetauscht wurden
+    void forSwappedSince(int ver, const std::function<void(float x0, float z0, float x1, float z1)>& fn) const;
     bool height(float x, float z, float& h);
     Vec3 normal(float x, float z);
     // yRef: Hoehe des Fahrzeugs (Boden); Strassen auf anderer Ebene (Bruecke ueber / Tunnel unter dem Fahrzeug) werden ignoriert
@@ -115,6 +125,9 @@ public:
     bool surface(float x, float z, float yRef, float& h); // Gelaende oder hoechste befahrbare Flaeche unter yRef
     Vec3 surfaceNormal(float x, float z, float yRef);
     struct Impl;
+    bool canSwap(double mx0, double my0, double mx1, double my1) const;
+    int needVer(double mx0, double my0, double mx1, double my1) const;
+    void updateFineElev(double mx, double my, double now);
 
 private:
     Impl* d = nullptr;

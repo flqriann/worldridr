@@ -81,10 +81,14 @@ bool allowed(int e, bool rev) { int o = E[e].s.oneway; return o == 0 || (o == 1 
 int fromNode(int e, bool rev) { return rev ? E[e].n1 : E[e].n0; }
 int toNode(int e, bool rev) { return rev ? E[e].n0 : E[e].n1; }
 Vec3 dirOf(int e, bool rev) { return rev ? Vec3{-E[e].dx, 0, -E[e].dz} : Vec3{E[e].dx, 0, E[e].dz}; }
-float laneOffset(const RoadSeg& s) {
-    if (s.oneway) return s.lanes >= 2 ? s.hw - s.hw / s.lanes : 0.0f;
-    int perDir = std::max(1, s.lanes / 2);
-    return s.lanes < 2 ? s.hw * 0.45f : s.hw - s.hw / perDir * 0.5f;
+// rechte Spur der Fahrtrichtung (Abstand rechts der Weglinie in Fahrtrichtung). t = Anteil entlang a->b, rev = gegen die Wegrichtung.
+// Die Fahrbahn kann neben der Linie liegen (Abbiegespur auf einer Seite): Versatz und Breite kommen aus dem Abschnitt.
+float laneOffset(const RoadSeg& s, float t = 0.5f, bool rev = false) {
+    float hw = segHw(s, t), off = segOff(s, t), lw = 2.0f * s.hw / std::max(1, (int)s.lanes);
+    float edge = rev ? hw - off : hw + off;   // Abstand des rechten Rands (in Fahrtrichtung) von der Linie
+    if (!s.oneway && s.lanes < 2) return edge - hw * 0.55f;
+    if (s.oneway && s.lanes < 2) return rev ? -off : off;
+    return edge - lw * 0.5f;
 }
 
 void chooseNext(AI& c) {
@@ -131,7 +135,8 @@ Vec3 pathPoint(const AI& c, float ahead) {
     if (d > E[e].len && c.ne >= 0) { d -= E[e].len; e = c.ne; rev = c.nrev; }
     Vec3 dir = dirOf(e, rev), a = nodeP[fromNode(e, rev)];
     Vec3 right{-dir.z, 0, dir.x};
-    return a + dir * d + right * (laneOffset(E[e].s) + c.latBias);
+    float tt = clampv(d / std::max(0.01f, E[e].len), 0.0f, 1.0f);
+    return a + dir * d + right * (laneOffset(E[e].s, rev ? 1.0f - tt : tt, rev) + c.latBias);
 }
 
 void rebuild() {

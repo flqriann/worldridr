@@ -1,0 +1,16 @@
+Fahrzeugmodelle mit Namensnennungspflicht
+=========================================
+
+assets/cars/carconcept.glb
+  "CarConcept" - Modell und Texturen: Eric Chadwick, (c) 2024 Darmstadt Graphics Group GmbH
+  Lizenz: Creative Commons Attribution 4.0 International (CC-BY 4.0)
+  Quelle: https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/CarConcept
+  Hinweis: enthaelt Khronos-Logos (eigene Marken-Lizenz von Khronos).
+
+Eigene Modelle hinzufuegen
+--------------------------
+Autos:    assets/cars/<name>.glb  (oder Ordner assets/cars/<name>/scene.gltf, wie aus Sketchfab entpackt)
+Zweiraeder: assets/bikes/<name>.glb  (Name mit moped/scooter/roller/vespa/mofa/50 = Moped, sonst Motorrad)
+Optional daneben <name>.json (bzw. scene.json im Ordner):
+  {"length": 4.5, "forward": "+z", "paint": "Materialname", "kind": 1, "rider": true, "credit": "Autor, Lizenz, Quelle"}
+Nicht unterstuetzt: Draco-/meshopt-Kompression, KTX2/WebP-Texturen (in Blender ohne Kompression als glTF exportieren).

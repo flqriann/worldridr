@@ -168,9 +168,13 @@ void Vehicle::update(float dt, World& world) {
             // Mathematische Ausgleichung: Die Bodenhoehe unter dem Rad darf sich je Meter Fahrstrecke nur um 0,45 m aendern (ca. 24 Grad).
             // Stufen und Spruenge der Daten (Strassenanfang, Hoehenmodell, Kachelgrenzen) werden so zu Rampen, statt das Auto abzuschiessen.
             // Echte Ebenenwechsel (> 2,5 m, z. B. Bruecke/Unterfuehrung) und Teleports werden direkt uebernommen.
-            float dxz = std::hypot(m.x - wh.gX, m.z - wh.gZ);
-            if (!wh.gInit || dxz > 20.0f || std::fabs(h - wh.gSm) > 2.5f) wh.gSm = h;
-            else { float lim = 0.45f * dxz + 0.015f, d = h - wh.gSm; wh.gSm += clampv(d, -lim, lim); }
+            // Nach oben zusaetzlich hoechstens 4 m/s: bei Tempo wurde aus einer Datenstufe sonst in Sekundenbruchteilen eine Rampe, und die
+            // Federung schoss das Auto in die Luft. Grosse Spruenge gelten nur als Ebenenwechsel, wenn die neue Flaeche unter dem Aufbau liegt
+            // (Bruecke/Absturz); eine Flaeche auf Hoehe des Aufbaus ist ein Hindernis und wird nicht schlagartig zum Boden.
+            float dxz = std::hypot(m.x - wh.gX, m.z - wh.gZ), d = h - wh.gSm;
+            bool level = std::fabs(d) > 2.5f && (d < 0 || h < pos.y - 0.35f);
+            if (!wh.gInit || dxz > 20.0f || level) wh.gSm = h;
+            else { float lim = 0.45f * dxz + 0.015f; wh.gSm += clampv(d, -lim, std::min(lim, 4.0f * dt + 0.01f)); }
             wh.gInit = true; wh.gX = m.x; wh.gZ = m.z;
             h = wh.gSm;
             wh.gp = {m.x, h, m.z};

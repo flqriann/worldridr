@@ -10,5 +10,5 @@ bool load(const std::string& dir, nlohmann::json& legacy);    // Kacheln lesen -
 bool save(const std::string& dir, const nlohmann::json& legacy); // altes Format -> Kacheln (nur geaenderte Dateien werden geschrieben)
 std::string newId();
 // Hoehenmodell aus <Kartenordner>/terrain.json (World Studio): ueberschreibt die Terrarium-Hoehen einer Zoom-12-Kachel (65536 Werte in Metern)
-void applyTerrain(int tx, int ty, float* heights);                                          // 16 Hex-Zeichen, zufaellig
+void applyTerrain(int z, int tx, int ty, float* heights);   // Terrarium-Kachel (Zoom 12 oder 14, 256 x 256)                                          // 16 Hex-Zeichen, zufaellig
 }

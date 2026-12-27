@@ -218,6 +218,38 @@ Feste Objekte sind Hindernis und Untergrund: Rampen, Podeste und **Treppen** (Me
 - **Verfolgerkamera** rückt näher ans Auto, wenn ein Gebäude oder Gelände im Weg ist. **Absturzprotokoll:** bei einem Absturz stehen Funktion, Datei
   und Zeile am Ende von `worldridr.log`.
 
+## Feine Höhen (Zoom 14) und Spurlage
+
+- **Höhenmodell:** Überall Terrarium Zoom 12 (in Österreich ca. 26 m Raster). Im Umkreis von 1,5 km um das Auto werden an Hängen, Ufern, Dämmen und
+  Einschnitten zusätzlich die Zoom-14-Kacheln geladen (dort steckt das amtliche 10-m-DGM; Cache `cache/elev/14_x_y.png`). Flach ist eine Kachel, wenn sich
+  benachbarte Zoom-12-Pixel um weniger als 1,5 m unterscheiden; dort wird nichts nachgeladen. Zum Rand nicht aktiver Nachbarn wird über ca. 260 m weich
+  auf Zoom 12 übergeblendet (keine Sprünge an Kachelgrenzen). Pixelwerte gelten jetzt für die Pixelmitte (vorher lag das Gelände ca. 13 m versetzt).
+- **Fester Datenstand:** Straßenprofile, Geländeanpassung und Geländenetz eines Chunks werden aus einem festen Stand gebaut; die Physik nutzt den Stand des
+  Chunks, in dem sie rechnet. Neue Zoom-14-Kacheln werden nie unter dem Auto aktiviert (mindestens 250 m Abstand); betroffene Chunks und Geländekacheln
+  werden neu gebaut und erst getauscht, wenn sie außer Sicht oder über 900 m entfernt sind. Vor dem Losfahren wartet der Start auf die feinen Höhen am Ort.
+- **Spurlage:** Zusatzspuren kommen auf ihre echte Seite: Linksabbieger links, Rechtsabbieger rechts (`turn:lanes`), ohne Angabe innen. `placement=*`
+  (left_of/middle_of/right_of) legt fest, wo die OSM-Linie zu den Spuren liegt. Jeder Fahrbahnrand läuft am Übergang einzeln auf den Rand der Fortsetzung
+  zu; Abbiegespuren laufen nur am Anfang ein und reichen bis zur Haltelinie. Kurze Abschnitte mit echter Abbiegespur werden nicht mehr an die Nachbarn
+  angeglichen. Markierungen, Spurpfeile, Physik (`RoadSeg::offA/offB/hwA/hwB`, `RoadHit::side` von der Fahrbahnmitte) und KI-Verkehr nutzen dieselbe Lage.
+- Testhilfe: `WR_ROADCHECK=1` meldet zusätzlich `LANECHECK` (Sprünge der rechten Spur an Abschnittsgrenzen, alt/neu), `=2` jede Stelle einzeln.
+
+## 3D-Wahrzeichen, Straßen über dem Gelände, Unterführungen, Kantenglättung
+
+- **Wahrzeichen:** Je Kachel werden die OSM-Bauteile (`building:part`, „Simple 3D Buildings“) geladen (Cache `cache/osm/parts_14_x_y.json`): Höhe,
+  Unterkante (`min_height`, `building:min_level`) und Dachform (Turmhelm, Kuppel, Pult-, Sattel-, Walmdach; Dachhöhen bis 150 m). Deckt ein Gebäude
+  zum Großteil aus Teilen ab, wird es nur aus den Teilen gezeichnet (Stephansdom mit 138-m-Südturm, Peterskirche mit Kuppel usw.). Kirchen haben eine
+  Steinfassade ohne Fensterraster. Echte 3D-Modelle (z. B. von Sketchfab) werden nicht automatisch geladen: Lizenz und Download sind dort nicht frei.
+- **Straße immer über dem Gelände:** Harte Regel im Geländenetz und in der Physik (`carveHeight`): Berührt eines der sechs Dreiecke um einen
+  Netzpunkt das Fahrbahnband (inkl. Gehsteig), liegt der Punkt nicht höher als die Fahrbahn. Gilt für alle Straßen mit eigener Höhe, auch für Brücken
+  (Brückenköpfe), Unterführungen und Studio-Overrides; grobe Geländestufen schreiben ohnehin keine Tiefe. `WR_ROADCHECK` meldet dazu `UEBERDECKT`.
+- **Unterführungen aus mehreren Stücken** (z. B. Wiener Neustadt, Kollonitschgasse/Zehnergasse unter der Südbahn) gelten als eine Durchfahrt:
+  Sollhöhe über die ganze Kette, untere Hülle mit höchstens 8 % Steigung (kein Buckel unter dem Damm). Der Studio-Override „Boden“ legt eine gerade
+  Rampe zwischen den äußeren Portalen auf Höhe der Zufahrten (vorher Rampe über den Damm und Stufen an den Portalen). Testhilfe: `WR_WAYDBG=<OSM-ID>`.
+- **Kantenglättung:** Bei eingeschalteter Kantenglättung (Standard ab Qualität „mittel“) wird die Szene mit 4-facher Abtastung gezeichnet und beim
+  Hochskalieren mit FXAA geglättet; das wirkt auch bei Renderauflösung unter 100 % (vorher dort ohne Wirkung). Chrom ist etwas rauer (kein Flimmern).
+- **Bodenschatten** der Fahrzeuge: weich auslaufendes, abgerundetes Rechteck statt eines halbtransparenten schwarzen Vierecks.
+- Testhilfe: `WR_SKYCAM=hoehe,abstand,neigung,drehung` setzt die Verfolgerkamera frei (Luftbilder für Tests).
+
 ## Brücken, Tunnel, Rampen und Spuren
 
 - **Höhenführung:** `bridge=*`, `tunnel=yes` und `layer=*` aus OpenStreetMap werden ausgewertet. Brücken sind eine Gerade zwischen den Enden (über Tälern
